@@ -109,12 +109,10 @@ pub async fn run_sampler(state: Arc<Mutex<VisualizationState>>, bus: jaeb::Event
             }
             s.sample_throughput();
         }
-        if let Ok(stats) = bus.stats().await {
-            let mut s = state.lock().expect("viz state lock poisoned");
-            s.bus_in_flight_async = stats.in_flight_async;
-            s.bus_publish_in_flight = stats.publish_in_flight;
-            s.bus_queue_capacity = stats.queue_capacity;
-            s.bus_total_subscriptions = stats.total_subscriptions;
-        }
+        let stats = bus.stats();
+        let mut s = state.lock().expect("viz state lock poisoned");
+        s.bus_in_flight_async = stats.in_flight_async;
+        s.bus_dispatches_in_flight = stats.dispatches_in_flight;
+        s.bus_total_subscriptions = stats.total_subscriptions;
     }
 }

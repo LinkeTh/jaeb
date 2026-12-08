@@ -1,0 +1,5 @@
+error: unknown attribute `unknown`, expected one of: retries, retry_strategy, retry_base_ms, retry_max_ms, retry_if, dead_letter, timeout_ms, order, name
+ --> tests/compile_fail/handler_unknown_attr.rs:8:11
+  |
+8 | #[handler(unknown = 42)]
+  |           ^^^^^^^

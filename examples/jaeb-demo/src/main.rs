@@ -13,17 +13,17 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 // ── Events ──────────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct OrderCheckOutEvent {
     order_id: i32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct OrderCancelledEvent {
     order_id: i32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct PaymentFailedEvent {
     order_id: i32,
 }
@@ -43,7 +43,7 @@ struct OnOrderCheckout {
 }
 
 impl EventHandler<OrderCheckOutEvent> for OnOrderCheckout {
-    async fn handle(&self, event: &OrderCheckOutEvent) -> HandlerResult {
+    async fn handle(&self, event: &OrderCheckOutEvent, _bus: &EventBus) -> HandlerResult {
         // async work: send email, update DB via self.pool, etc.
         self.pool.persist(event.order_id);
         // Simulate transient failure on first attempt.
@@ -64,7 +64,7 @@ impl EventHandler<OrderCheckOutEvent> for OnOrderCheckout {
 struct OnOrderCancelled;
 
 impl SyncEventHandler<OrderCancelledEvent> for OnOrderCancelled {
-    fn handle(&self, event: &OrderCancelledEvent) -> HandlerResult {
+    fn handle(&self, event: &OrderCancelledEvent, _bus: &EventBus) -> HandlerResult {
         info!("sync: order {} cancelled", event.order_id);
         Ok(())
     }
@@ -78,7 +78,7 @@ impl SyncEventHandler<OrderCancelledEvent> for OnOrderCancelled {
 struct CheckoutLogger;
 
 impl EventHandler<OrderCheckOutEvent> for CheckoutLogger {
-    async fn handle(&self, event: &OrderCheckOutEvent) -> HandlerResult {
+    async fn handle(&self, event: &OrderCheckOutEvent, _bus: &EventBus) -> HandlerResult {
         info!("logger: order {} checked out", event.order_id);
         Ok(())
     }
@@ -93,7 +93,7 @@ impl EventHandler<OrderCheckOutEvent> for CheckoutLogger {
 struct OnPaymentFailed;
 
 impl EventHandler<PaymentFailedEvent> for OnPaymentFailed {
-    async fn handle(&self, event: &PaymentFailedEvent) -> HandlerResult {
+    async fn handle(&self, event: &PaymentFailedEvent, _bus: &EventBus) -> HandlerResult {
         Err(format!("payment gateway unavailable for order {}", event.order_id).into())
     }
 
@@ -106,7 +106,7 @@ impl EventHandler<PaymentFailedEvent> for OnPaymentFailed {
 struct DeadLetterLogger;
 
 impl SyncEventHandler<DeadLetter> for DeadLetterLogger {
-    fn handle(&self, dl: &DeadLetter) -> HandlerResult {
+    fn handle(&self, dl: &DeadLetter, _bus: &EventBus) -> HandlerResult {
         info!(
             "dead-letter: event={} subscription={} attempts={} error={}",
             dl.event_name, dl.subscription_id, dl.attempts, dl.error
@@ -140,7 +140,7 @@ async fn checkout(order_id: i32, bus: &EventBus) {
         .expect("failed to publish checkout event");
 }
 
-async fn subscribe_listeners(bus: &EventBus) {
+fn subscribe_listeners(bus: &EventBus) {
     let attempts = Arc::new(AtomicUsize::new(0));
 
     let pool = DbPool;
@@ -151,13 +151,12 @@ async fn subscribe_listeners(bus: &EventBus) {
 
     let _ = bus
         .subscribe_with_policy(OnOrderCheckout { pool, attempts }, retry_policy)
-        .await
         .expect("failed to subscribe async handler");
 
-    let _ = bus.subscribe(OnOrderCancelled).await.expect("failed to subscribe sync handler");
+    let _ = bus.subscribe(OnOrderCancelled).expect("failed to subscribe sync handler");
 
     // Struct-based listener for simple one-off logging:
-    let _ = bus.subscribe(CheckoutLogger).await.expect("failed to subscribe checkout logger");
+    let _ = bus.subscribe(CheckoutLogger).expect("failed to subscribe checkout logger");
 
     // Always-failing handler with dead-letter enabled to demonstrate the dead-letter pipeline.
     let dl_policy = SubscriptionPolicy::default()
@@ -166,12 +165,10 @@ async fn subscribe_listeners(bus: &EventBus) {
         .with_dead_letter(true);
     let _ = bus
         .subscribe_with_policy(OnPaymentFailed, dl_policy)
-        .await
         .expect("failed to subscribe payment-failed handler");
 
     let _ = bus
         .subscribe_dead_letters(DeadLetterLogger)
-        .await
         .expect("failed to subscribe dead-letter listener");
 }
 
@@ -187,8 +184,8 @@ async fn main() {
 
     init_prometheus(&3000);
 
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
-    subscribe_listeners(&bus).await;
+    let bus = EventBus::builder().build().expect("valid config");
+    subscribe_listeners(&bus);
 
     checkout(42, &bus).await;
     cancellation(42, &bus).await;
@@ -198,8 +195,7 @@ async fn main() {
         .await
         .expect("failed to publish payment-failed event");
 
-    // Give async handlers and retries time to complete, then shut down cleanly.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // `shutdown` waits for async handlers and their retries to complete.
     bus.shutdown().await.expect("failed to shutdown event bus");
 }
 

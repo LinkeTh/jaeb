@@ -1,0 +1,5 @@
+error: handler dependency parameter type must be `Dep<T>` (or `bus: &EventBus`); add `use jaeb::Dep` and annotate as `Dep(name): Dep<MyType>` or `name: Dep<MyType>`
+  --> tests/compile_fail/handler_invalid_extra_param.rs:11:40
+   |
+11 | async fn on_event(event: &MyEvent, db: Db) -> HandlerResult {
+   |                                        ^^

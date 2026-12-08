@@ -1,0 +1,17 @@
+error: #[handler] functions cannot have type or const generic parameters; write one function per concrete type
+ --> tests/compile_fail/handler_generic_fn.rs:9:19
+  |
+9 | async fn on_event<T>(event: &MyEvent) -> HandlerResult {
+  |                   ^
+
+error: #[handler] functions cannot have type or const generic parameters; write one function per concrete type
+  --> tests/compile_fail/handler_generic_fn.rs:15:19
+   |
+15 | fn on_event_const<const N: usize>(event: &MyEvent) -> HandlerResult {
+   |                   ^^^^^^^^^^^^^^
+
+error: #[dead_letter_handler] functions cannot have type or const generic parameters; write one function per concrete type
+  --> tests/compile_fail/handler_generic_fn.rs:21:19
+   |
+21 | fn on_dead_letter<T>(event: &DeadLetter) -> HandlerResult {
+   |                   ^

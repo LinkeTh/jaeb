@@ -22,7 +22,7 @@ struct AsyncCounter {
 }
 
 impl EventHandler<Ping> for AsyncCounter {
-    async fn handle(&self, event: &Ping) -> HandlerResult {
+    async fn handle(&self, event: &Ping, _bus: &EventBus) -> HandlerResult {
         self.count.fetch_add(event.value, Ordering::SeqCst);
         Ok(())
     }
@@ -33,7 +33,7 @@ struct SyncCounter {
 }
 
 impl SyncEventHandler<Ping> for SyncCounter {
-    fn handle(&self, event: &Ping) -> HandlerResult {
+    fn handle(&self, event: &Ping, _bus: &EventBus) -> HandlerResult {
         self.count.fetch_add(event.value, Ordering::SeqCst);
         Ok(())
     }
@@ -44,7 +44,7 @@ struct PongCounter {
 }
 
 impl SyncEventHandler<Pong> for PongCounter {
-    fn handle(&self, event: &Pong) -> HandlerResult {
+    fn handle(&self, event: &Pong, _bus: &EventBus) -> HandlerResult {
         self.count.fetch_add(event.value, Ordering::SeqCst);
         Ok(())
     }
@@ -54,10 +54,10 @@ impl SyncEventHandler<Pong> for PongCounter {
 
 #[tokio::test]
 async fn async_handler_receives_event() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let count = Arc::new(AtomicUsize::new(0));
 
-    let _ = bus.subscribe(AsyncCounter { count: Arc::clone(&count) }).await.expect("subscribe");
+    let _ = bus.subscribe(AsyncCounter { count: Arc::clone(&count) }).expect("subscribe");
 
     bus.publish(Ping { value: 42 }).await.expect("publish");
 
@@ -69,10 +69,10 @@ async fn async_handler_receives_event() {
 
 #[tokio::test]
 async fn sync_handler_receives_event() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let count = Arc::new(AtomicUsize::new(0));
 
-    let _ = bus.subscribe(SyncCounter { count: Arc::clone(&count) }).await.expect("subscribe");
+    let _ = bus.subscribe(SyncCounter { count: Arc::clone(&count) }).expect("subscribe");
 
     bus.publish(Ping { value: 7 }).await.expect("publish");
 
@@ -83,7 +83,7 @@ async fn sync_handler_receives_event() {
 
 #[tokio::test]
 async fn publish_with_no_listeners_is_noop() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
 
     // Publishing with no registered handlers should not error or panic.
     bus.publish(Ping { value: 99 }).await.expect("publish with no listeners");
@@ -93,7 +93,7 @@ async fn publish_with_no_listeners_is_noop() {
 
 #[tokio::test]
 async fn multiple_handlers_same_event_all_receive() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let sync_count = Arc::new(AtomicUsize::new(0));
     let async_count_a = Arc::new(AtomicUsize::new(0));
     let async_count_b = Arc::new(AtomicUsize::new(0));
@@ -102,21 +102,18 @@ async fn multiple_handlers_same_event_all_receive() {
         .subscribe(SyncCounter {
             count: Arc::clone(&sync_count),
         })
-        .await
         .expect("subscribe sync");
 
     let _ = bus
         .subscribe(AsyncCounter {
             count: Arc::clone(&async_count_a),
         })
-        .await
         .expect("subscribe async a");
 
     let _ = bus
         .subscribe(AsyncCounter {
             count: Arc::clone(&async_count_b),
         })
-        .await
         .expect("subscribe async b");
 
     bus.publish(Ping { value: 5 }).await.expect("publish");
@@ -131,7 +128,7 @@ async fn multiple_handlers_same_event_all_receive() {
 
 #[tokio::test]
 async fn handlers_only_receive_their_event_type() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let ping_count = Arc::new(AtomicUsize::new(0));
     let pong_count = Arc::new(AtomicUsize::new(0));
 
@@ -139,14 +136,12 @@ async fn handlers_only_receive_their_event_type() {
         .subscribe(SyncCounter {
             count: Arc::clone(&ping_count),
         })
-        .await
         .expect("subscribe ping");
 
     let _ = bus
         .subscribe(PongCounter {
             count: Arc::clone(&pong_count),
         })
-        .await
         .expect("subscribe pong");
 
     // Only publish Ping — Pong handler must not fire.

@@ -1,7 +1,5 @@
 mod config;
 
-use std::future::Future;
-use std::pin::Pin;
 use std::time::Duration;
 
 use jaeb::EventBus;
@@ -31,7 +29,7 @@ pub use summer_jaeb_macros::event_listener;
 pub trait TypedListenerRegistrar: Send + Sync + 'static {
     /// Subscribe this listener to the event bus, resolving any required state
     /// from the application's component registry.
-    fn register<'a>(&self, bus: &'a EventBus, app: &'a AppBuilder) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+    fn register(&self, bus: &EventBus, app: &AppBuilder);
 }
 
 // Collect `&'static dyn TypedListenerRegistrar` — matches summer-rs's own pattern
@@ -61,6 +59,9 @@ pub mod _private {
 /// summer-rs plugin that registers a [`jaeb::EventBus`] as an application component
 /// and auto-subscribes all `#[event_listener]` functions.
 ///
+/// Listeners are registered in `inventory` (link) order, so listeners with equal `order`
+/// have no defined relative order (as in Spring); give distinct values when order matters.
+///
 /// # Plugin Dependencies
 ///
 /// If your `#[event_listener]` functions inject components (via `Component<T>`),
@@ -84,29 +85,27 @@ pub mod _private {
 ///
 /// # Shutdown
 ///
-/// The summer `Plugin` trait does not provide a teardown hook, so this plugin
-/// **does not** call [`EventBus::shutdown()`] automatically.  If you need a
-/// graceful drain of in-flight handlers, retrieve the bus from the component
-/// registry and call `shutdown()` manually before the application exits:
-///
-/// ```rust,ignore
-/// let bus: EventBus = app.get_component().unwrap();
-/// bus.shutdown().await.expect("shutdown");
-/// ```
+/// The plugin registers a summer shutdown hook that calls [`EventBus::shutdown()`],
+/// draining in-flight handlers (bounded by `shutdown_timeout_secs`, 30 s by default).
+/// A shutdown timeout is logged as an error and does not abort other shutdown hooks.
+/// Calling `shutdown()` manually beforehand is harmless (it is idempotent).
 ///
 /// # Panics
 ///
 /// The plugin panics during [`build`](Plugin::build) if:
-/// - The resulting `EventBusBuilder` configuration is invalid (e.g. zero buffer size).
+/// - The `[jaeb]` config section cannot be deserialized (wrong types or unknown keys).
+/// - The resulting `EventBusBuilder` configuration is invalid (e.g. `max_concurrent_async = 0`).
 ///
 /// # Usage
 ///
 /// ```toml
 /// # Cargo.toml
 /// [dependencies]
-/// summer-jaeb = "0.1"
+/// jaeb = "0.6"
+/// summer = "0.7"
+/// summer-jaeb = "0.6"
 /// # Optional: enable handler timing metrics
-/// # summer-jaeb = { version = "0.1", features = ["metrics"] }
+/// # summer-jaeb = { version = "0.6", features = ["metrics"] }
 /// ```
 ///
 /// ```rust,ignore
@@ -125,14 +124,13 @@ pub mod _private {
 /// Configuration (`app.toml`):
 /// ```toml
 /// [jaeb]
-/// buffer_size = 512
 /// handler_timeout_secs = 5
 /// max_concurrent_async = 100
 /// shutdown_timeout_secs = 10
 /// ```
 ///
-/// If the `[jaeb]` section is missing or cannot be parsed, the plugin falls
-/// back to builder defaults and logs a warning.
+/// If the `[jaeb]` section is missing, builder defaults are used. An invalid
+/// section (wrong types or unknown keys) is a fatal startup error.
 ///
 /// Retrieve the bus elsewhere via dependency injection:
 /// ```rust,ignore
@@ -179,28 +177,15 @@ impl Default for SummerJaeb {
 
 #[async_trait]
 impl Plugin for SummerJaeb {
-    fn name(&self) -> &str {
-        "SummerJaeb"
-    }
-
-    fn dependencies(&self) -> Vec<&str> {
-        self.deps.iter().map(String::as_str).collect()
-    }
-
     async fn build(&self, app: &mut AppBuilder) {
-        let config = match app.get_config::<Config>() {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                tracing::warn!(error = %err, "summer-jaeb: failed to load [jaeb] config, using defaults");
-                Config::default()
-            }
-        };
+        // A missing [jaeb] section deserializes to defaults, so an error here is a real misconfiguration.
+        let config = app.get_config::<Config>().unwrap_or_else(|err| {
+            error!(error = %err, "summer-jaeb: invalid [jaeb] configuration");
+            panic!("summer-jaeb: {err}");
+        });
 
         let mut builder = EventBus::builder();
 
-        if let Some(size) = config.buffer_size {
-            builder = builder.buffer_size(size);
-        }
         if let Some(secs) = config.handler_timeout_secs {
             builder = builder.handler_timeout(Duration::from_secs(secs));
         }
@@ -211,10 +196,10 @@ impl Plugin for SummerJaeb {
             builder = builder.shutdown_timeout(Duration::from_secs(secs));
         }
 
-        let bus = match builder.build().await {
+        let bus = match builder.build() {
             Ok(bus) => bus,
             Err(err) => {
-                // A bad configuration (e.g. buffer_size = 0) is a fatal
+                // A bad configuration is a fatal
                 // startup error — there is no sensible fallback.
                 error!(error = %err, "summer-jaeb: invalid event bus configuration");
                 panic!("summer-jaeb: {err}");
@@ -222,12 +207,31 @@ impl Plugin for SummerJaeb {
         };
         app.add_component(bus.clone());
 
+        let shutdown_bus = bus.clone();
+        app.add_shutdown_hook(move |_| {
+            Box::new(async move {
+                // Log instead of returning Err: summer skips the remaining shutdown hooks on Err.
+                if let Err(err) = shutdown_bus.shutdown().await {
+                    error!(error = %err, "summer-jaeb: event bus shutdown failed");
+                }
+                Ok("jaeb event bus shut down".to_string())
+            })
+        });
+
         // Auto-register all #[event_listener] functions discovered by inventory
         let listeners: Vec<_> = auto_listeners().collect();
         info!(count = listeners.len(), "summer-jaeb: auto-registering event listeners");
         for registrar in listeners {
-            registrar.register(&bus, app).await;
+            registrar.register(&bus, app);
         }
+    }
+
+    fn name(&self) -> &str {
+        "SummerJaeb"
+    }
+
+    fn dependencies(&self) -> Vec<&str> {
+        self.deps.iter().map(String::as_str).collect()
     }
 }
 

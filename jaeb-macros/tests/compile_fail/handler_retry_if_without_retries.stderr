@@ -1,0 +1,5 @@
+error: `retry_if` has no effect without `retries`; add `retries = N`
+ --> tests/compile_fail/handler_retry_if_without_retries.rs:9:11
+  |
+9 | #[handler(retry_if = never)]
+  |           ^^^^^^^^

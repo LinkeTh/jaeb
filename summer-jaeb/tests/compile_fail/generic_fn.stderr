@@ -1,0 +1,5 @@
+error: #[event_listener] functions cannot have type or const generic parameters; write one function per concrete type
+  --> tests/compile_fail/generic_fn.rs:10:19
+   |
+10 | async fn on_event<T>(event: &MyEvent) -> HandlerResult {
+   |                   ^

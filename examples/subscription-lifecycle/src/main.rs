@@ -15,7 +15,7 @@ struct Tick;
 struct Counter(Arc<AtomicUsize>);
 
 impl SyncEventHandler<Tick> for Counter {
-    fn handle(&self, _event: &Tick) -> HandlerResult {
+    fn handle(&self, _event: &Tick, _bus: &EventBus) -> HandlerResult {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -25,16 +25,16 @@ impl SyncEventHandler<Tick> for Counter {
 
 #[tokio::main]
 async fn main() {
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let count = Arc::new(AtomicUsize::new(0));
 
     // 1. Subscribe and unsubscribe explicitly.
-    let sub = bus.subscribe::<Tick, _, _>(Counter(Arc::clone(&count))).await.expect("subscribe failed");
+    let sub = bus.subscribe::<Tick, _, _>(Counter(Arc::clone(&count))).expect("subscribe failed");
 
     bus.publish(Tick).await.expect("publish failed");
     println!("after first publish: {}", count.load(Ordering::SeqCst)); // 1
 
-    sub.unsubscribe().await.expect("unsubscribe failed");
+    sub.unsubscribe().expect("unsubscribe failed");
     bus.publish(Tick).await.expect("publish failed");
     println!("after unsubscribe + publish: {}", count.load(Ordering::SeqCst)); // still 1
 
@@ -42,7 +42,6 @@ async fn main() {
     {
         let _guard = bus
             .subscribe::<Tick, _, _>(Counter(Arc::clone(&count)))
-            .await
             .expect("subscribe failed")
             .into_guard();
 

@@ -1,79 +1,83 @@
-use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::Notify;
-use tokio::task::AbortHandle;
+use tokio::sync::{Notify, watch};
 
 pub(crate) struct AsyncTaskTracker {
-    next_id: AtomicU64,
     in_flight: AtomicUsize,
-    tasks: Option<StdMutex<HashMap<u64, AbortHandle>>>,
+    rejecting_new_tasks: AtomicBool,
+    /// Flipped to `true` once on shutdown timeout; every tracked task stops at its next await point.
+    cancel: watch::Sender<bool>,
     notify: Notify,
 }
 
-impl Default for AsyncTaskTracker {
-    fn default() -> Self {
-        Self::new(true)
+/// Decrements `in_flight` when a tracked task finishes, is cancelled, or panics.
+struct InFlightGuard(Arc<AsyncTaskTracker>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.0.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.notify.notify_waiters();
+        }
     }
 }
 
 impl AsyncTaskTracker {
-    pub(crate) fn new(track_abort_handles: bool) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            next_id: AtomicU64::new(1),
             in_flight: AtomicUsize::new(0),
-            tasks: track_abort_handles.then(|| StdMutex::new(HashMap::new())),
+            rejecting_new_tasks: AtomicBool::new(false),
+            cancel: watch::Sender::new(false),
             notify: Notify::new(),
         }
     }
 
-    pub(crate) fn spawn_tracked<F>(self: &Arc<Self>, fut: F)
+    pub(crate) fn spawn_tracked<F>(self: &Arc<Self>, fut: F) -> bool
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
-        let tracker = Arc::clone(self);
-
-        if let Some(tasks) = &self.tasks {
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let mut guard = tasks.lock().expect("tracker task lock poisoned");
-
-            // Keep the map lock across spawn so the abort handle is inserted
-            // before the task can complete and attempt removal.
-            let handle = tokio::spawn(async move {
-                fut.await;
-                tracker.finish_task(Some(id));
-            });
-
-            guard.insert(id, handle.abort_handle());
-        } else {
-            tokio::spawn(async move {
-                fut.await;
-                tracker.finish_task(None);
-            });
+        if self.rejecting_new_tasks.load(Ordering::Acquire) {
+            return false;
         }
+
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        let guard = InFlightGuard(Arc::clone(self));
+        // `wait_for` checks the current value first, so a task spawned after cancellation stops immediately.
+        let mut cancel = self.cancel.subscribe();
+        tokio::spawn(async move {
+            let _guard = guard;
+            tokio::select! {
+                biased;
+                _ = cancel.wait_for(|&cancelled| cancelled) => {}
+                () = fut => {}
+            }
+        });
+        true
     }
 
     pub(crate) fn in_flight(&self) -> usize {
         self.in_flight.load(Ordering::Acquire)
     }
 
-    /// Increment the in-flight counter without spawning a task.
-    /// Used by persistent async workers that manage their own execution.
-    pub(crate) fn track_external(&self) {
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
+    /// `true` once a shutdown timed out (tasks were or will be aborted).
+    pub(crate) fn is_rejecting_new_tasks(&self) -> bool {
+        self.rejecting_new_tasks.load(Ordering::Acquire)
     }
 
-    /// Decrement the in-flight counter for an externally-managed work item.
-    /// Must be paired with a prior `track_external()` call.
-    pub(crate) fn finish_external(&self) {
-        let prev = self.in_flight.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 {
-            self.notify.notify_waiters();
+    pub(crate) fn reject_new_tasks(&self) {
+        self.rejecting_new_tasks.store(true, Ordering::Release);
+    }
+
+    /// Wait until no tracked task is running.
+    pub(crate) async fn wait_idle(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.in_flight() == 0 {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -82,61 +86,17 @@ impl AsyncTaskTracker {
             return false;
         }
 
-        if let Some(timeout) = timeout {
-            let wait = async {
-                loop {
-                    let notified = self.notify.notified();
-                    if self.in_flight() == 0 {
-                        return;
-                    }
-                    notified.await;
-                }
-            };
-            if tokio::time::timeout(timeout, wait).await.is_err() {
-                debug_assert!(
-                    self.tasks.is_some(),
-                    "shutdown timeout requires tracked abort handles to cancel in-flight tasks"
-                );
-                let handles: Vec<AbortHandle> = self
-                    .tasks
-                    .as_ref()
-                    .map(|tasks| {
-                        let mut guard = tasks.lock().expect("tracker task lock poisoned");
-                        guard.drain().map(|(_, h)| h).collect()
-                    })
-                    .unwrap_or_default();
-                for handle in &handles {
-                    handle.abort();
-                }
-                return true;
-            }
-            false
-        } else {
-            loop {
-                let notified = self.notify.notified();
-                if self.in_flight() == 0 {
-                    break;
-                }
-                notified.await;
-            }
-            false
+        let wait = self.wait_idle();
+        let Some(timeout) = timeout else {
+            wait.await;
+            return false;
+        };
+        if tokio::time::timeout(timeout, wait).await.is_ok() {
+            return false;
         }
-    }
-
-    fn finish_task(&self, id: Option<u64>) {
-        let prev = self.in_flight.fetch_sub(1, Ordering::AcqRel);
-        if let Some(id) = id {
-            self.remove_abort_handle(id);
-        }
-        if prev == 1 {
-            self.notify.notify_waiters();
-        }
-    }
-
-    fn remove_abort_handle(&self, id: u64) {
-        if let Some(tasks) = &self.tasks {
-            tasks.lock().expect("tracker task lock poisoned").remove(&id);
-        }
+        self.reject_new_tasks();
+        self.cancel.send_replace(true);
+        true
     }
 }
 
@@ -144,11 +104,12 @@ impl AsyncTaskTracker {
 mod tests {
     use super::AsyncTaskTracker;
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::sync::Barrier;
 
     #[tokio::test]
-    async fn tracker_does_not_leak_handles_for_fast_tasks() {
-        let tracker = Arc::new(AsyncTaskTracker::new(true));
+    async fn tracker_drains_fast_tasks() {
+        let tracker = Arc::new(AsyncTaskTracker::new());
         let barrier = Arc::new(Barrier::new(2));
 
         tracker.spawn_tracked({
@@ -159,15 +120,23 @@ mod tests {
         });
 
         barrier.wait().await;
-        let timed_out = tracker.shutdown(Some(std::time::Duration::from_secs(1))).await;
+        let timed_out = tracker.shutdown(Some(Duration::from_secs(1))).await;
         assert!(!timed_out, "tracker shutdown should complete without timeout");
+        assert_eq!(tracker.in_flight(), 0, "in_flight should be 0 after completion");
+    }
 
-        let guard = tracker
-            .tasks
-            .as_ref()
-            .expect("tracker should track abort handles in this test")
-            .lock()
-            .expect("tracker task lock poisoned");
-        assert!(guard.is_empty(), "tracker task map should be empty after completion");
+    #[tokio::test]
+    async fn tracker_cancels_long_running_tasks_on_timeout() {
+        let tracker = Arc::new(AsyncTaskTracker::new());
+        assert!(tracker.spawn_tracked(std::future::pending()));
+
+        let timed_out = tracker.shutdown(Some(Duration::from_millis(20))).await;
+        assert!(timed_out, "shutdown should report timeout");
+        assert!(!tracker.spawn_tracked(async {}), "no task may be spawned after timeout");
+
+        tokio::time::timeout(Duration::from_secs(1), tracker.shutdown(None))
+            .await
+            .expect("cancelled task should release in_flight");
+        assert_eq!(tracker.in_flight(), 0, "in_flight should return to 0 after cancellation");
     }
 }

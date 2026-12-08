@@ -86,8 +86,8 @@ async fn on_order_placed(event: &OrderPlacedEvent, Component(db): Component<DbPo
 }
 
 /// Sync listener: reacts to an order being shipped.
-/// Sync handlers execute exactly once — retries are only available for async
-/// handlers. On failure, a dead letter is emitted (enabled by default).
+/// Without `retries` it runs once; on failure, a dead letter is emitted
+/// (enabled by default).
 #[event_listener(name = "order_shipped")]
 fn on_order_shipped(event: &OrderShippedEvent) -> HandlerResult {
     info!(order_id = event.order_id, "order shipped — updating inventory");

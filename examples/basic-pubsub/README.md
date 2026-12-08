@@ -1,6 +1,7 @@
 # basic-pubsub
 
-The simplest possible jaeb example: one event, one async handler, one publish.
+The simplest jaeb example: one event, one async `EventHandler` and two `SyncEventHandler`s
+ordered with `SubscriptionPolicy::order` (lower runs first), one publish.
 A good starting point for understanding the core API.
 
 ## Run
@@ -11,9 +12,10 @@ cargo run -p basic-pubsub
 
 ## What it demonstrates
 
-| Concept | Where |
-|---|---|
-| `EventBus::builder().buffer_size(...).build().await` | Creates a bus with a fixed-size publish buffer |
-| `bus.subscribe` | Registers an `EventHandler` implementation |
-| `bus.publish` | Dispatches an event; returns after async tasks are spawned |
-| `bus.shutdown` | Drains in-flight tasks and stops the bus |
+| Concept                                              | Where                                                      |
+|------------------------------------------------------|------------------------------------------------------------|
+| `EventBus::builder().build()`       | Creates a bus with default runtime settings                |
+| `bus.subscribe`                                      | Registers an `EventHandler` implementation                 |
+| `bus.subscribe_with_policy` + `with_order`           | Registers `SyncEventHandler`s with an explicit order       |
+| `bus.publish`                                        | Runs sync listeners inline; async ones are spawned         |
+| `bus.shutdown`                                       | Waits for in-flight async listeners and stops the bus      |

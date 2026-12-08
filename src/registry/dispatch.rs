@@ -1,31 +1,26 @@
-use std::any::Any;
+use std::any::{Any, TypeId};
+use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
-use futures_util::{
-    FutureExt,
-    stream::{FuturesUnordered, StreamExt},
-};
-use tokio::sync::mpsc;
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
+use futures_util::FutureExt;
 #[cfg(feature = "trace")]
-use tracing::{Instrument, error, warn};
-
-#[cfg(feature = "metrics")]
-use metrics::counter;
+use tracing::Instrument;
+use tracing::{debug, error, warn};
 
 use super::types::{
-    ControlNotification, DispatchContext, ErasedAsyncHandlerFn, ErasedMiddleware, EventType, HandlerFuture, ListenerFailure, RegistrySnapshot,
-    SyncListenerEntry, TypeSlot, TypedMiddlewareEntry,
+    DispatchContext, ErasedAsyncHandlerFn, ErasedMiddleware, ErasedSyncHandlerFn, EventType, ListenerEntry, ListenerFailure, ListenerKind,
+    RegistrySnapshot, TypeSlot,
 };
-use super::worker::{WorkItem, WorkItemData};
-use crate::error::{EventBusError, HandlerResult};
+use crate::bus::EventBus;
+use crate::error::{EventBusError, HandlerError, HandlerPanicked, HandlerResult, HandlerTimedOut, NonRetryable};
 use crate::middleware::MiddlewareDecision;
-use crate::types::{DeadLetter, SubscriptionId, SubscriptionPolicy};
+use crate::types::{DeadLetter, RetryPredicate};
+#[cfg(feature = "metrics")]
+use metrics::counter;
 
 #[cfg(feature = "metrics")]
 use crate::metrics::TimerGuard;
@@ -40,488 +35,396 @@ fn extract_panic_message(panic_payload: Box<dyn Any + Send>) -> String {
     }
 }
 
-fn middleware_panic_error(panic_payload: Box<dyn Any + Send>) -> EventBusError {
-    EventBusError::MiddlewareRejected(format!("middleware panicked: {}", extract_panic_message(panic_payload)))
+/// A caught handler panic: never retried, and always logged at ERROR.
+fn handler_panic_error(panic_payload: Box<dyn Any + Send>) -> HandlerError {
+    Box::new(NonRetryable(Box::new(HandlerPanicked::new(extract_panic_message(panic_payload)))))
 }
 
-struct CatchUnwindFuture {
-    inner: HandlerFuture,
-}
-
-impl CatchUnwindFuture {
-    fn new(inner: HandlerFuture) -> Self {
-        Self { inner }
+fn middleware_panic_error(event_name: &'static str, panic_payload: Box<dyn Any + Send>) -> EventBusError {
+    EventBusError::MiddlewarePanicked {
+        event_name,
+        message: extract_panic_message(panic_payload),
     }
 }
 
-impl std::future::Future for CatchUnwindFuture {
-    type Output = Result<HandlerResult, String>;
+/// How long a listener may wait for a concurrency permit before the wait is logged.
+const PERMIT_WAIT_WARN_AFTER: Duration = Duration::from_secs(5);
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        let this = self.as_mut().get_mut();
-        match catch_unwind(AssertUnwindSafe(|| this.inner.as_mut().poll(cx))) {
-            Ok(Poll::Ready(result)) => Poll::Ready(Ok(result)),
-            Ok(Poll::Pending) => Poll::Pending,
-            Err(panic_payload) => Poll::Ready(Err(extract_panic_message(panic_payload))),
+/// Wait for a `max_concurrent_async` permit, logging `publish.permit_wait` once if it takes long:
+/// a wait that never ends is usually a handler awaiting a task that publishes (see the builder docs).
+/// `deferred`: the wait runs inside the listener's spawned task (nested publish), not in `publish`.
+async fn acquire_permit(
+    limit: Arc<Semaphore>,
+    event_name: &'static str,
+    listener: &ListenerEntry,
+    deferred: bool,
+) -> Result<OwnedSemaphorePermit, AcquireError> {
+    // Fast path without a timer: no per-listener timer cost, and runtimes built without
+    // `enable_time` keep working whenever a permit is free.
+    let limit = match Arc::clone(&limit).try_acquire_owned() {
+        Ok(permit) => return Ok(permit),
+        Err(TryAcquireError::Closed) => return limit.acquire_owned().await,
+        Err(TryAcquireError::NoPermits) => limit,
+    };
+    let mut acquire = std::pin::pin!(limit.acquire_owned());
+    match tokio::time::timeout(PERMIT_WAIT_WARN_AFTER, &mut acquire).await {
+        Ok(permit) => permit,
+        Err(_) => {
+            warn!(
+                event = event_name,
+                listener_id = listener.id.as_u64(),
+                handler_name = listener.name,
+                deferred,
+                waited_ms = PERMIT_WAIT_WARN_AFTER.as_millis() as u64,
+                "publish.permit_wait"
+            );
+            acquire.await
         }
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct AsyncListenerMeta {
-    pub subscription_id: SubscriptionId,
-    pub subscription_policy: SubscriptionPolicy,
-    pub handler_name: Option<&'static str>,
+tokio::task_local! {
+    /// Set (to the running bus's [`EventBus::id`]) while an async handler task runs; nested publishes
+    /// defer their permit wait into the spawned task.
+    pub(crate) static IN_ASYNC_HANDLER: usize;
+    /// Set (to the running bus's [`EventBus::id`]) while an accepted dispatch runs its middleware and
+    /// sync listeners: their follow-up publishes are accepted during a shutdown drain, and `shutdown`
+    /// called from async middleware must not wait for its own publish.
+    pub(crate) static IN_DISPATCH: usize;
 }
 
-fn sync_listener_failed(listener: &SyncListenerEntry, event_name: &'static str, event: &EventType, err: String) -> ListenerFailure {
-    ListenerFailure {
-        event_name,
-        subscription_id: listener.id,
-        attempts: 1,
-        error: err,
-        dead_letter: listener.subscription_policy.dead_letter,
-        event: Arc::clone(event),
-        handler_name: listener.name,
+async fn finalize_listener_failure(bus: &EventBus, failure: ListenerFailure) {
+    report_failure(&failure, false);
+    if let Some(dead_letter) = dead_letter_from_failure(failure) {
+        let snapshot = bus.inner.snapshot.load_full();
+        deliver_dead_letter(snapshot.as_ref(), dead_letter).await;
     }
 }
 
-pub(crate) async fn execute_async_listener(
-    handler: ErasedAsyncHandlerFn,
-    event: EventType,
+/// Run global (unless `skip_global`) then typed middlewares. Every publish (dead letters included) passes through here exactly once,
+/// except the no-listener fast path in `dispatch_accepted`, which counts `eventbus.publish` itself.
+async fn run_middlewares(
+    snapshot: &RegistrySnapshot,
+    slot: Option<&TypeSlot>,
+    event: &EventType,
     event_name: &'static str,
-    listener: AsyncListenerMeta,
-    handler_timeout: Option<Duration>,
-) -> Option<ListenerFailure> {
-    let mut retries_left = listener.subscription_policy.max_retries;
+    skip_global: bool,
+) -> Result<(), EventBusError> {
+    #[cfg(feature = "metrics")]
+    counter!("eventbus.publish", "event" => event_name).increment(1);
+
+    let global = snapshot.global_middlewares.iter().filter(|_| !skip_global).map(|(_, mw)| mw);
+    let typed = slot.into_iter().flat_map(|slot| slot.middlewares.iter()).map(|mw| &mw.middleware);
+
+    for mw in global.chain(typed) {
+        let decision = match mw {
+            ErasedMiddleware::Async(f) => AssertUnwindSafe(f(event_name, Arc::clone(event))).catch_unwind().await,
+            ErasedMiddleware::Sync(f) => catch_unwind(AssertUnwindSafe(|| f(event_name, event.as_ref()))),
+        }
+        .map_err(|payload| middleware_panic_error(event_name, payload))?;
+        if let MiddlewareDecision::Reject(reason) = decision {
+            #[cfg(feature = "trace")]
+            tracing::trace!(event = event_name, reason = %reason, "middleware.rejected");
+            return Err(EventBusError::MiddlewareRejected { event_name, reason });
+        }
+    }
+    Ok(())
+}
+
+/// Run one listener invocation with its retries; the only place that decides when to retry or give up.
+async fn run_with_retries<Fut>(
+    listener: &ListenerEntry,
+    event: &EventType,
+    event_name: &'static str,
+    dead_letter: bool,
+    mut attempt: impl FnMut() -> Fut,
+) -> Result<(), ListenerFailure>
+where
+    Fut: Future<Output = HandlerResult>,
+{
+    let policy = listener.subscription_policy;
     let mut attempts = 0usize;
     loop {
         attempts += 1;
-
-        #[cfg(feature = "metrics")]
-        let _timer = TimerGuard::start("eventbus.handler.duration", event_name, listener.handler_name);
-
-        let handler_future = CatchUnwindFuture::new(handler(Arc::clone(&event)));
-
-        let result = match handler_timeout {
-            Some(timeout) => match tokio::time::timeout(timeout, handler_future).await {
-                Ok(Ok(inner)) => inner,
-                Ok(Err(panic_msg)) => Err(format!("handler panicked: {panic_msg}").into()),
-                Err(_) => Err(format!("handler timed out after {timeout:?}").into()),
-            },
-            None => match handler_future.await {
-                Ok(inner) => inner,
-                Err(panic_msg) => Err(format!("handler panicked: {panic_msg}").into()),
-            },
+        let result = {
+            #[cfg(feature = "metrics")]
+            let _timer = TimerGuard::start(event_name, listener.metrics_label.clone());
+            attempt().await
         };
 
-        match result {
-            Ok(()) => return None,
-            Err(err) => {
-                let error_message = err.to_string();
-                if retries_left == 0 {
-                    return Some(ListenerFailure {
-                        event_name,
-                        subscription_id: listener.subscription_id,
-                        attempts,
-                        error: error_message,
-                        dead_letter: listener.subscription_policy.dead_letter,
-                        event: Arc::clone(&event),
-                        handler_name: listener.handler_name,
-                    });
-                }
-
-                retries_left -= 1;
-                #[cfg(feature = "trace")]
-                warn!(
-                    event = event_name,
-                    listener_id = listener.subscription_id.as_u64(),
-                    handler_name = listener.handler_name,
-                    attempts,
-                    retries_left,
-                    error = %error_message,
-                    "handler.retry"
-                );
-
-                if let Some(strategy) = listener.subscription_policy.retry_strategy {
-                    tokio::time::sleep(strategy.delay_for_attempt(attempts - 1)).await;
-                }
-            }
+        let Err(err) = result else {
+            #[cfg(feature = "trace")]
+            tracing::trace!(
+                event = event_name,
+                listener_id = listener.id.as_u64(),
+                handler_name = listener.name,
+                attempts,
+                "handler.completed"
+            );
+            return Ok(());
+        };
+        // `NonRetryable` is unwrapped so dead letters and `HandlerFailed` carry the handler's own error.
+        let (err, retryable) = match err.downcast::<NonRetryable>() {
+            Ok(marker) => (marker.0, false),
+            Err(err) => (err, true),
+        };
+        let exhausted = attempts > policy.max_retries;
+        // Cut short (not exhausted): `NonRetryable` (incl. panics), or `retry_if` refused a retry that was still left.
+        let permanent = !retryable || (!exhausted && policy.retry_if.is_some_and(|retry| !retry_allowed(retry, err.as_ref())));
+        if exhausted || permanent {
+            return Err(ListenerFailure {
+                event_name,
+                subscription_id: listener.id,
+                attempts,
+                error: Arc::from(err),
+                dead_letter,
+                event: Arc::clone(event),
+                handler_name: listener.name,
+                permanent,
+                non_retryable: !retryable,
+                #[cfg(feature = "metrics")]
+                metrics_label: listener.metrics_label.clone(),
+            });
         }
+        warn!(
+            event = event_name,
+            listener_id = listener.id.as_u64(),
+            handler_name = listener.name,
+            attempts,
+            // Counts the retry about to run: `retries_left = 1` means exactly one more attempt follows.
+            retries_left = policy.max_retries - attempts + 1,
+            error = %err,
+            "handler.retry"
+        );
+        #[cfg(feature = "metrics")]
+        counter!("eventbus.handler.retry", "event" => event_name, "handler" => listener.metrics_label.clone()).increment(1);
+        tokio::time::sleep(policy.retry_delay(attempts - 1)).await;
     }
 }
 
-fn should_fire_once(once: bool, fired: Option<&Arc<AtomicBool>>) -> bool {
-    if !once {
-        return true;
-    }
-    if let Some(flag) = fired {
-        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
-    } else {
-        true
-    }
+/// Ask the `retry_if` predicate; a panicking predicate counts as "do not retry" so the failure is still reported.
+fn retry_allowed(retry: RetryPredicate, err: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    catch_unwind(AssertUnwindSafe(|| retry(err))).unwrap_or(false)
 }
 
-pub(crate) async fn dispatch_slot(
-    slot: &TypeSlot,
+/// Run one sync listener with its retries. A terminal failure is returned, not logged.
+async fn run_sync_listener(
+    listener: &ListenerEntry,
+    handler: &ErasedSyncHandlerFn,
     event: &EventType,
     event_name: &'static str,
-    dispatch_ctx: &DispatchContext<'_>,
-) -> Vec<SubscriptionId> {
-    let mut once_removed = Vec::new();
+) -> Result<(), ListenerFailure> {
+    let attempt = || {
+        std::future::ready(
+            catch_unwind(AssertUnwindSafe(|| handler(event.as_ref()))).unwrap_or_else(|panic_payload| Err(handler_panic_error(panic_payload))),
+        )
+    };
+    // Sync failures propagate to the publisher, never to dead letters.
+    run_with_retries(listener, event, event_name, false, attempt).await
+}
 
-    // Async lane: schedule async handlers without waiting for sync gate.
-    if dispatch_ctx.spawn_async_handlers && !slot.async_listeners.is_empty() {
-        let handler_timeout = dispatch_ctx.handler_timeout;
-        let semaphore = slot.async_semaphore.as_ref().map(Arc::clone);
+async fn deliver_dead_letter(snapshot: &RegistrySnapshot, dead_letter: DeadLetter) {
+    let event_name = std::any::type_name::<DeadLetter>();
+    let event = Arc::new(dead_letter) as EventType;
 
-        if slot.async_listeners.len() == 1 {
-            let listener = &slot.async_listeners[0];
-            if should_fire_once(listener.once, listener.fired.as_ref()) {
-                if listener.once {
-                    once_removed.push(listener.id);
-                }
-
-                let listener_meta = AsyncListenerMeta {
-                    subscription_id: listener.id,
-                    subscription_policy: listener.subscription_policy,
-                    handler_name: listener.name,
-                };
-
-                // Fast path: use the persistent worker to avoid per-publish tokio::spawn().
-                // Falls back to spawn for `once` listeners (need synchronous once_removed return).
-                if !listener.once
-                    && let Some(worker) = &slot.worker
-                {
-                    worker.send(WorkItem::from_data(
-                        WorkItemData {
-                            handler: Arc::clone(&listener.handler),
-                            event: Arc::clone(event),
-                            event_name,
-                            meta: listener_meta,
-                            handler_timeout,
-                            notify_tx: dispatch_ctx.notify_tx.clone(),
-                            concurrency_semaphore: semaphore,
-                            #[cfg(feature = "trace")]
-                            parent_span: dispatch_ctx.parent_span.clone(),
-                        },
-                        Arc::clone(dispatch_ctx.tracker),
-                    ));
-                } else {
-                    let tracker = Arc::clone(dispatch_ctx.tracker);
-                    let handler = Arc::clone(&listener.handler);
-                    let event = Arc::clone(event);
-                    let notify = dispatch_ctx.notify_tx.clone();
-                    #[cfg(feature = "trace")]
-                    let parent_span = dispatch_ctx.parent_span.clone();
-                    tracker.spawn_tracked({
-                        let fut = async move {
-                            let task = async {
-                                if let Some(failure) = execute_async_listener(handler, event, event_name, listener_meta, handler_timeout).await {
-                                    let _ = notify.send(ControlNotification::Failure(failure));
-                                }
-                            };
-
-                            if let Some(semaphore) = semaphore {
-                                if let Ok(_permit) = semaphore.acquire().await {
-                                    task.await;
-                                }
-                            } else {
-                                task.await;
-                            }
-                        };
-                        #[cfg(feature = "trace")]
-                        let fut = fut.instrument(parent_span);
-                        fut
-                    });
-                }
-            }
+    let slot = snapshot.by_type.get(&TypeId::of::<DeadLetter>()).map(AsRef::as_ref);
+    // Global middleware (e.g. an allow-list) must not silently swallow failure records; only typed DeadLetter middleware applies.
+    if let Err(err) = run_middlewares(snapshot, slot, &event, event_name, true).await {
+        // A panicking DeadLetter middleware is a bug that loses failure records: ERROR, not WARN.
+        if matches!(err, EventBusError::MiddlewarePanicked { .. }) {
+            error!(reason = %err, "dead_letter.dropped");
         } else {
-            let mut async_batch = FuturesUnordered::new();
+            warn!(reason = %err, "dead_letter.dropped");
+        }
+        return;
+    }
 
-            for listener in slot.async_listeners.iter() {
-                if !should_fire_once(listener.once, listener.fired.as_ref()) {
-                    continue;
-                }
-                if listener.once {
-                    once_removed.push(listener.id);
-                }
+    let Some(slot) = slot.filter(|slot| !slot.listeners.is_empty()) else {
+        debug!("dead_letter.no_listener");
+        return;
+    };
+    // Dead-letter listener failures are already logged; never propagate or recurse, and keep going.
+    for listener in slot.listeners.iter() {
+        // Async dead-letter listeners are rejected at subscribe time.
+        if let ListenerKind::Sync(handler) = &listener.kind
+            && let Err(failure) = run_sync_listener(listener, handler, &event, event_name).await
+        {
+            report_failure(&failure, false);
+        }
+    }
+}
 
-                let listener_meta = AsyncListenerMeta {
-                    subscription_id: listener.id,
-                    subscription_policy: listener.subscription_policy,
-                    handler_name: listener.name,
-                };
-                let handler = Arc::clone(&listener.handler);
-                let event = Arc::clone(event);
-                let semaphore = semaphore.as_ref().map(Arc::clone);
-                async_batch.push(async move {
-                    let task = async { execute_async_listener(handler, event, event_name, listener_meta, handler_timeout).await };
-
-                    if let Some(semaphore) = semaphore {
-                        if let Ok(_permit) = semaphore.acquire().await { task.await } else { None }
-                    } else {
-                        task.await
-                    }
-                });
-            }
-
-            if !async_batch.is_empty() {
-                let notify = dispatch_ctx.notify_tx.clone();
-                let tracker = Arc::clone(dispatch_ctx.tracker);
-                #[cfg(feature = "trace")]
-                let parent_span = dispatch_ctx.parent_span.clone();
-                tracker.spawn_tracked({
-                    let fut = async move {
-                        while let Some(failure) = async_batch.next().await {
-                            if let Some(failure) = failure {
-                                let _ = notify.send(ControlNotification::Failure(failure));
-                            }
-                        }
-                    };
-                    #[cfg(feature = "trace")]
-                    let fut = fut.instrument(parent_span);
-                    fut
-                });
+async fn execute_async_listener(
+    handler: ErasedAsyncHandlerFn,
+    event: EventType,
+    event_name: &'static str,
+    listener: &ListenerEntry,
+    bus_timeout: Option<Duration>,
+) -> Result<(), ListenerFailure> {
+    let handler_timeout = listener.subscription_policy.timeout.or(bus_timeout);
+    let attempt = || {
+        let attempt = AssertUnwindSafe(handler(Arc::clone(&event))).catch_unwind();
+        async move {
+            let outcome = match handler_timeout {
+                Some(timeout) => tokio::time::timeout(timeout, attempt).await.map_err(|_| HandlerTimedOut::new(timeout)),
+                None => Ok(attempt.await),
+            };
+            match outcome {
+                Ok(Ok(inner)) => inner,
+                Ok(Err(panic_payload)) => Err(handler_panic_error(panic_payload)),
+                Err(timed_out) => Err(Box::new(timed_out) as HandlerError),
             }
         }
-    }
+    };
+    run_with_retries(listener, &event, event_name, listener.subscription_policy.dead_letter, attempt).await
+}
 
-    if slot.sync_listeners.is_empty() {
-        return once_removed;
-    }
+/// Returns `false` when the listener was not spawned because the bus is shutting down.
+async fn spawn_async_listener(
+    listener: &ListenerEntry,
+    handler: &ErasedAsyncHandlerFn,
+    event: EventType,
+    event_name: &'static str,
+    dispatch_ctx: &DispatchContext<'_>,
+) -> bool {
+    let bus = dispatch_ctx.bus.clone();
+    // Backpressure: wait for a permit before spawning; the task holds it across all retries.
+    // A publish awaited directly inside an async handler of this same bus already holds one of its permits, so
+    // waiting here could deadlock once all permits are held by publishing handlers: defer the wait into the task.
+    // Another bus's handler holds none of this bus's permits, so it waits like any publisher.
+    // shortcut: the task-local is not inherited by tasks the handler spawns, so a handler that
+    // spawns a task to publish and awaits it can still deadlock at the limit; documented on the builder,
+    // made visible by the `publish.permit_wait` warning and bounded by `handler_timeout` / `shutdown_timeout`.
+    let nested = IN_ASYNC_HANDLER.try_with(|id| *id == bus.id()).unwrap_or(false);
+    let (permit, deferred_limit) = match &bus.inner.async_limit {
+        Some(limit) if nested => (None, Some(Arc::clone(limit))),
+        Some(limit) => match acquire_permit(Arc::clone(limit), event_name, listener, false).await {
+            Ok(permit) => (Some(permit), None),
+            // Closed by a timed-out shutdown.
+            Err(_) => return false,
+        },
+        None => (None, None),
+    };
+    let handler = Arc::clone(handler);
+    let listener = listener.clone();
 
-    // Sync lane: serialized FIFO for sync handlers only.
-    let _guard = slot.sync_gate.lock().await;
-    for listener in slot.sync_listeners.iter() {
-        if !should_fire_once(listener.once, listener.fired.as_ref()) {
-            continue;
+    let task = IN_ASYNC_HANDLER.scope(bus.id(), async move {
+        let _permit = match deferred_limit {
+            Some(limit) => match acquire_permit(limit, event_name, &listener, true).await {
+                Ok(permit) => Some(permit),
+                Err(_) => return,
+            },
+            None => permit,
+        };
+        if let Err(failure) = execute_async_listener(handler, event, event_name, &listener, bus.inner.handler_timeout).await {
+            finalize_listener_failure(&bus, failure).await;
         }
-        if listener.once {
-            once_removed.push(listener.id);
-        }
+    });
 
-        #[cfg(feature = "metrics")]
-        let _timer = TimerGuard::start("eventbus.handler.duration", event_name, listener.name);
+    #[cfg(feature = "trace")]
+    let task = task.instrument(dispatch_ctx.parent_span.clone());
 
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            // Safe because we only pass shared references to listener code.
-            (listener.handler)(event.as_ref())
-        }))
-        .unwrap_or_else(|panic_payload| Err(extract_panic_message(panic_payload).into()));
-
-        if let Err(err) = result {
-            let _ = dispatch_ctx.notify_tx.send(ControlNotification::Failure(sync_listener_failed(
-                listener,
-                event_name,
-                event,
-                err.to_string(),
-            )));
-        }
-    }
-
-    once_removed
+    dispatch_ctx.bus.inner.tracker.spawn_tracked(task)
 }
 
 pub(crate) async fn dispatch_with_snapshot(
     snapshot: &RegistrySnapshot,
-    slot: Option<&Arc<TypeSlot>>,
+    slot: Option<&TypeSlot>,
     event: EventType,
     event_name: &'static str,
     dispatch_ctx: &DispatchContext<'_>,
-) -> Result<Vec<SubscriptionId>, EventBusError> {
-    #[cfg(feature = "metrics")]
-    counter!("eventbus.publish", "event" => event_name).increment(1);
-
-    if snapshot.global_middlewares.is_empty() {
-        let Some(slot) = slot else {
-            return Ok(Vec::new());
-        };
-        if slot.middlewares.is_empty() {
-            return Ok(dispatch_slot(slot.as_ref(), &event, event_name, dispatch_ctx).await);
-        }
-    } else {
-        for (_id, mw) in snapshot.global_middlewares.iter() {
-            let decision = match mw {
-                ErasedMiddleware::Async(f) => match AssertUnwindSafe(f(event_name, Arc::clone(&event))).catch_unwind().await {
-                    Ok(decision) => decision,
-                    Err(panic_payload) => return Err(middleware_panic_error(panic_payload)),
-                },
-                ErasedMiddleware::Sync(f) => match catch_unwind(AssertUnwindSafe(|| f(event_name, event.as_ref()))) {
-                    Ok(decision) => decision,
-                    Err(panic_payload) => return Err(middleware_panic_error(panic_payload)),
-                },
-            };
-            if let MiddlewareDecision::Reject(reason) = decision {
-                return Err(EventBusError::MiddlewareRejected(reason));
-            }
-        }
-    }
-
-    let Some(slot) = slot else {
-        return Ok(Vec::new());
-    };
-
-    if !slot.middlewares.is_empty() {
-        for slot_mw in slot.middlewares.iter() {
-            let decision = match &slot_mw.middleware {
-                TypedMiddlewareEntry::Async(mw) => match AssertUnwindSafe(mw(event_name, Arc::clone(&event))).catch_unwind().await {
-                    Ok(decision) => decision,
-                    Err(panic_payload) => return Err(middleware_panic_error(panic_payload)),
-                },
-                TypedMiddlewareEntry::Sync(mw) => match catch_unwind(AssertUnwindSafe(|| mw(event_name, event.as_ref()))) {
-                    Ok(decision) => decision,
-                    Err(panic_payload) => return Err(middleware_panic_error(panic_payload)),
-                },
-            };
-            if let MiddlewareDecision::Reject(reason) = decision {
-                return Err(EventBusError::MiddlewareRejected(reason));
-            }
-        }
-    }
-
-    Ok(dispatch_slot(slot.as_ref(), &event, event_name, dispatch_ctx).await)
-}
-
-pub(crate) async fn dispatch_sync_only_with_snapshot<E>(
-    snapshot: &RegistrySnapshot,
-    slot: Option<&Arc<TypeSlot>>,
-    event: &E,
-    event_name: &'static str,
-    notify_tx: &mpsc::UnboundedSender<ControlNotification>,
-) -> Result<Vec<SubscriptionId>, EventBusError>
-where
-    E: Any + Send + Sync + Clone + 'static,
-{
-    #[cfg(feature = "metrics")]
-    counter!("eventbus.publish", "event" => event_name).increment(1);
-
-    let event_any = event as &(dyn Any + Send + Sync);
-
-    if snapshot.global_middlewares.is_empty() {
-        let Some(slot) = slot else {
-            return Ok(Vec::new());
-        };
-        if slot.middlewares.is_empty() && slot.sync_listeners.is_empty() {
-            return Ok(Vec::new());
-        }
-    } else {
-        for (_id, mw) in snapshot.global_middlewares.iter() {
-            let decision = match mw {
-                ErasedMiddleware::Sync(f) => match catch_unwind(AssertUnwindSafe(|| f(event_name, event_any))) {
-                    Ok(decision) => decision,
-                    Err(panic_payload) => return Err(middleware_panic_error(panic_payload)),
-                },
-                ErasedMiddleware::Async(_) => {
-                    debug_assert!(false, "sync-only path entered with async global middleware");
-                    return Err(EventBusError::MiddlewareRejected(
-                        "internal dispatch invariant violated: async global middleware in sync-only path".to_string(),
-                    ));
-                }
-            };
-            if let MiddlewareDecision::Reject(reason) = decision {
-                return Err(EventBusError::MiddlewareRejected(reason));
-            }
-        }
-    }
-
-    let Some(slot) = slot else {
-        return Ok(Vec::new());
-    };
-
-    if !slot.middlewares.is_empty() {
-        for slot_mw in slot.middlewares.iter() {
-            let decision = match &slot_mw.middleware {
-                TypedMiddlewareEntry::Sync(mw) => match catch_unwind(AssertUnwindSafe(|| mw(event_name, event_any))) {
-                    Ok(decision) => decision,
-                    Err(panic_payload) => return Err(middleware_panic_error(panic_payload)),
-                },
-                TypedMiddlewareEntry::Async(_) => {
-                    debug_assert!(false, "sync-only path entered with async typed middleware");
-                    return Err(EventBusError::MiddlewareRejected(
-                        "internal dispatch invariant violated: async typed middleware in sync-only path".to_string(),
-                    ));
-                }
-            };
-            if let MiddlewareDecision::Reject(reason) = decision {
-                return Err(EventBusError::MiddlewareRejected(reason));
-            }
-        }
-    }
-
-    if slot.sync_listeners.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut once_removed = Vec::new();
-    let mut failure_event: Option<EventType> = None;
-    let _guard = slot.sync_gate.lock().await;
-    for listener in slot.sync_listeners.iter() {
-        if !should_fire_once(listener.once, listener.fired.as_ref()) {
-            continue;
-        }
-        if listener.once {
-            once_removed.push(listener.id);
-        }
-
-        #[cfg(feature = "metrics")]
-        let _timer = TimerGuard::start("eventbus.handler.duration", event_name, listener.name);
-
-        let result = catch_unwind(AssertUnwindSafe(|| (listener.handler)(event_any)))
-            .unwrap_or_else(|panic_payload| Err(extract_panic_message(panic_payload).into()));
-
-        if let Err(err) = result {
-            let event_payload = failure_event.get_or_insert_with(|| Arc::new(event.clone()) as EventType).clone();
-            let _ = notify_tx.send(ControlNotification::Failure(ListenerFailure {
-                event_name,
-                subscription_id: listener.id,
-                attempts: 1,
-                error: err.to_string(),
-                dead_letter: listener.subscription_policy.dead_letter,
-                event: event_payload,
-                handler_name: listener.name,
-            }));
-        }
-    }
-
-    Ok(once_removed)
-}
-
-pub(crate) fn dead_letter_from_failure(failure: &ListenerFailure) -> Option<DeadLetter> {
+) -> Result<(), EventBusError> {
     #[cfg(feature = "trace")]
-    error!(
-        event = failure.event_name,
-        listener_id = failure.subscription_id.as_u64(),
-        handler_name = failure.handler_name,
-        attempts = failure.attempts,
-        error = %failure.error,
-        "handler.failed"
-    );
+    tracing::trace!(event = event_name, "dispatch.start");
+    run_middlewares(snapshot, slot, &event, event_name, false).await?;
 
-    #[cfg(feature = "metrics")]
-    if let Some(name) = failure.handler_name {
-        counter!("eventbus.handler.error", "event" => failure.event_name, "listener" => name).increment(1);
+    let Some(slot) = slot else {
+        return Ok(());
+    };
+
+    // One ordered walk: async listeners are spawned when reached, sync ones run inline.
+    // A terminal sync failure stops every later listener and propagates to the publisher.
+    for listener in slot.listeners.iter() {
+        #[cfg(feature = "trace")]
+        tracing::trace!(
+            event = event_name,
+            listener_id = listener.id.as_u64(),
+            handler_name = listener.name,
+            mode = if matches!(listener.kind, ListenerKind::Async(_)) {
+                "async"
+            } else {
+                "sync"
+            },
+            "dispatch.listener"
+        );
+        match &listener.kind {
+            ListenerKind::Async(handler) => {
+                if !spawn_async_listener(listener, handler, Arc::clone(&event), event_name, dispatch_ctx).await {
+                    return Err(EventBusError::Stopped);
+                }
+            }
+            ListenerKind::Sync(handler) => {
+                run_sync_listener(listener, handler, &event, event_name)
+                    .await
+                    .inspect_err(|failure| report_failure(failure, true))
+                    .map_err(|f| EventBusError::HandlerFailed {
+                        event_name: f.event_name,
+                        subscription_id: f.subscription_id,
+                        handler_name: f.handler_name,
+                        attempts: f.attempts,
+                        error: f.error,
+                    })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Log and count a terminal listener failure.
+///
+/// `returned_to_caller`: the publisher gets the error back (sync listener), so an ordinary failure is
+/// a WARN there, as is a `non_retryable` error; other failures nobody else sees (async, dead-letter
+/// listeners) and panics are ERROR.
+fn report_failure(failure: &ListenerFailure, returned_to_caller: bool) {
+    macro_rules! log_failure {
+        ($level:ident) => {
+            $level!(
+                event = failure.event_name,
+                listener_id = failure.subscription_id.as_u64(),
+                handler_name = failure.handler_name,
+                attempts = failure.attempts,
+                error = %failure.error,
+                "handler.failed"
+            )
+        };
+    }
+    // WARN when someone else owns the outcome: the caller (sync) or the handler itself (`non_retryable`, a
+    // deliberate decision). Panics (`NonRetryable` internally) and anything nobody else sees stay ERROR.
+    if (returned_to_caller || failure.non_retryable) && !failure.error.is::<HandlerPanicked>() {
+        log_failure!(warn);
     } else {
-        counter!("eventbus.handler.error", "event" => failure.event_name).increment(1);
+        log_failure!(error);
     }
 
-    let dead_letter_type = std::any::type_name::<DeadLetter>();
-    if failure.dead_letter && failure.event_name != dead_letter_type {
+    #[cfg(feature = "metrics")]
+    counter!("eventbus.handler.error", "event" => failure.event_name, "handler" => failure.metrics_label.clone()).increment(1);
+}
+
+fn dead_letter_from_failure(failure: ListenerFailure) -> Option<DeadLetter> {
+    let dead_letter_type_id = TypeId::of::<DeadLetter>();
+    if failure.dead_letter && (*failure.event).type_id() != dead_letter_type_id {
         #[cfg(feature = "metrics")]
-        if let Some(name) = failure.handler_name {
-            counter!("eventbus.dead_letter", "event" => failure.event_name, "handler" => name).increment(1);
-        } else {
-            counter!("eventbus.dead_letter", "event" => failure.event_name).increment(1);
-        }
+        counter!("eventbus.dead_letter", "event" => failure.event_name, "handler" => failure.metrics_label.clone()).increment(1);
 
         Some(DeadLetter {
             event_name: failure.event_name,
             subscription_id: failure.subscription_id,
             attempts: failure.attempts,
-            error: failure.error.clone(),
-            event: failure.event.clone(),
+            error: failure.error,
+            event: failure.event,
             failed_at: std::time::SystemTime::now(),
             handler_name: failure.handler_name,
+            permanent: failure.permanent,
         })
     } else {
         None

@@ -1,0 +1,5 @@
+error: `retry_max_ms` has no effect with `retry_strategy = "fixed"` (every retry waits `retry_base_ms`); remove `retry_max_ms`
+ --> tests/compile_fail/handler_fixed_with_max_ms.rs:8:71
+  |
+8 | #[handler(retries = 3, retry_strategy = "fixed", retry_base_ms = 100, retry_max_ms = 5000)]
+  |                                                                       ^^^^^^^^^^^^

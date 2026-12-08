@@ -1,0 +1,5 @@
+error: state parameter must use `Component(name): Component<Type>` syntax (or be `bus: &EventBus`)
+  --> tests/compile_fail/invalid_extra_param.rs:12:36
+   |
+12 | async fn on_event(event: &MyEvent, db: Db) -> HandlerResult {
+   |                                    ^^

@@ -2,51 +2,31 @@
 
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
-use syn::{Ident, Type};
+use syn::ext::IdentExt;
+use syn::{FnArg, Ident, ItemFn, Type, parse_quote};
 
-use crate::attrs::HandlerAttrs;
 use crate::validate::DepParam;
+use jaeb_macro_support::{PolicyAttrs, extract_wrapper_inner_type};
 
 // ── Naming helpers ────────────────────────────────────────────────────────────
 
-pub(crate) fn handler_struct_ident(fn_name: &Ident) -> Ident {
-    format_ident!("{}Handler", to_pascal_case(&fn_name.to_string()))
+pub(crate) fn handler_struct_ident(fn_name: &Ident) -> syn::Result<Ident> {
+    let pascal = to_pascal_case(&fn_name.unraw().to_string());
+    if !pascal.starts_with(|c: char| c.is_alphabetic()) {
+        return Err(syn::Error::new_spanned(
+            fn_name,
+            format!(
+                "cannot derive a handler struct name from `{fn_name}` (it would be `{pascal}Handler`); rename the function to start with a letter"
+            ),
+        ));
+    }
+    Ok(format_ident!("{pascal}Handler"))
 }
 
 /// Generate the private `__<PascalCase>Resolved` struct ident used when a
 /// handler has `Dep<T>` parameters.
 pub(crate) fn resolved_struct_ident(fn_name: &Ident) -> Ident {
-    format_ident!("__{}Resolved", to_pascal_case(&fn_name.to_string()))
-}
-
-// ── Handler trait impls (no deps — handler struct IS the handler) ─────────────
-
-pub(crate) fn gen_async_handler_impl(handler_ident: &Ident, event_ty: &Type, fn_name: &Ident, handler_name: Option<&str>) -> TokenStream2 {
-    let name_method = gen_name_method(handler_name);
-
-    quote! {
-        impl ::jaeb::EventHandler<#event_ty> for #handler_ident {
-            async fn handle(&self, event: &#event_ty) -> ::jaeb::HandlerResult {
-                #fn_name(event).await
-            }
-
-            #name_method
-        }
-    }
-}
-
-pub(crate) fn gen_sync_handler_impl(handler_ident: &Ident, event_ty: &Type, fn_name: &Ident, handler_name: Option<&str>) -> TokenStream2 {
-    let name_method = gen_name_method(handler_name);
-
-    quote! {
-        impl ::jaeb::SyncEventHandler<#event_ty> for #handler_ident {
-            fn handle(&self, event: &#event_ty) -> ::jaeb::HandlerResult {
-                #fn_name(event)
-            }
-
-            #name_method
-        }
-    }
+    format_ident!("__{}Resolved", to_pascal_case(&fn_name.unraw().to_string()))
 }
 
 // ── Resolved struct + handler trait impls (with deps) ────────────────────────
@@ -64,314 +44,119 @@ pub(crate) fn gen_resolved_struct(resolved_ident: &Ident, dep_params: &[DepParam
         })
         .collect();
 
-    // Emit a static assertion that each dep type implements Clone.  This
-    // produces a diagnostic pointing at the generated code rather than at
-    // the impl — not perfect, but better than a confusing "method `clone`
-    // not found" error from inside the handler impl.
-    let clone_assertions: Vec<TokenStream2> = dep_params
-        .iter()
-        .map(|dp| {
-            let ty = &dp.inner_ty;
-            quote! {
-                const _: fn() = || {
-                    fn _assert_clone<T: ::core::clone::Clone>() {}
-                    _assert_clone::<#ty>();
-                };
-            }
-        })
-        .collect();
-
     quote! {
         #[doc(hidden)]
         struct #resolved_ident {
             #(#fields,)*
         }
 
-        #(#clone_assertions)*
     }
 }
 
-/// `EventHandler<E>` impl on the resolved struct — passes cloned dep values as
-/// `::jaeb::Dep(...)` to the original inner function.
-pub(crate) fn gen_async_handler_impl_resolved(
-    resolved_ident: &Ident,
+/// Handler trait impl on `self_ty`; each `Dep<T>` field is passed as `::jaeb::Dep(&self.field)`
+/// (no per-event clone).
+pub(crate) fn gen_handler_impl(
+    is_async: bool,
+    self_ty: &Ident,
     event_ty: &Type,
-    inner_fn_ident: &Ident,
+    fn_ident: &Ident,
     dep_params: &[DepParam],
     handler_name: Option<&str>,
+    bus_pos: Option<usize>,
 ) -> TokenStream2 {
-    let call_args: Vec<TokenStream2> = dep_params
+    let args = dep_params
         .iter()
         .map(|dp| {
             let name = &dp.name;
-            quote! { ::jaeb::Dep(self.#name.clone()) }
+            quote! { ::jaeb::Dep(&self.#name) }
         })
         .collect();
-    let name_method = gen_name_method(handler_name);
-
-    quote! {
-        impl ::jaeb::EventHandler<#event_ty> for #resolved_ident {
-            async fn handle(&self, event: &#event_ty) -> ::jaeb::HandlerResult {
-                #inner_fn_ident(event, #(#call_args),*).await
-            }
-
-            #name_method
-        }
-    }
+    jaeb_macro_support::gen_handler_impl(is_async, self_ty, event_ty, fn_ident, args, handler_name, bus_pos)
 }
 
-/// `SyncEventHandler<E>` impl on the resolved struct.
-pub(crate) fn gen_sync_handler_impl_resolved(
-    resolved_ident: &Ident,
-    event_ty: &Type,
-    inner_fn_ident: &Ident,
-    dep_params: &[DepParam],
-    handler_name: Option<&str>,
-) -> TokenStream2 {
-    let call_args: Vec<TokenStream2> = dep_params
-        .iter()
-        .map(|dp| {
-            let name = &dp.name;
-            quote! { ::jaeb::Dep(self.#name.clone()) }
-        })
-        .collect();
-    let name_method = gen_name_method(handler_name);
-
-    quote! {
-        impl ::jaeb::SyncEventHandler<#event_ty> for #resolved_ident {
-            fn handle(&self, event: &#event_ty) -> ::jaeb::HandlerResult {
-                #inner_fn_ident(event, #(#call_args),*)
-            }
-
-            #name_method
+/// Rewrite each `Dep<T>` parameter of the re-emitted inner function to
+/// `::jaeb::Dep<&T>`, so the generated handler can pass its build-time value
+/// by reference instead of cloning it on every event.
+pub(crate) fn borrow_dep_params(func: &mut ItemFn) {
+    for arg in func.sig.inputs.iter_mut().skip(1) {
+        if let FnArg::Typed(pat_ty) = arg
+            && let Some(inner) = extract_wrapper_inner_type(&pat_ty.ty, "Dep")
+        {
+            *pat_ty.ty = parse_quote! { ::jaeb::Dep<&#inner> };
         }
     }
 }
 
 // ── HandlerDescriptor / DeadLetterDescriptor impls ───────────────────────────
 
-/// `impl HandlerDescriptor` for a handler **without** `Dep<T>` parameters.
-/// The descriptor subscribes itself (the unit struct) directly.
-pub(crate) fn gen_handler_descriptor_impl(handler_ident: &Ident, event_ty: &Type, attrs: &HandlerAttrs, is_async: bool) -> TokenStream2 {
-    let subscribe_call = if attrs.has_subscription_policy() {
-        let policy = gen_subscription_policy(attrs, is_async);
-        quote! {
-            bus.subscribe_with_policy::<#event_ty, _, _>(#handler_ident, #policy).await
-        }
-    } else {
-        quote! {
-            bus.subscribe::<#event_ty, _, _>(#handler_ident).await
-        }
-    };
-
-    quote! {
-        impl ::jaeb::HandlerDescriptor for #handler_ident {
-            fn register<'a>(
-                &'a self,
-                bus: &'a ::jaeb::EventBus,
-                _deps: &'a ::jaeb::Deps,
-            ) -> ::core::pin::Pin<
-                ::std::boxed::Box<
-                    dyn ::core::future::Future<
-                            Output = ::core::result::Result<::jaeb::Subscription, ::jaeb::EventBusError>,
-                        > + ::core::marker::Send
-                        + 'a,
-                >,
-            > {
-                ::std::boxed::Box::pin(async move { #subscribe_call })
-            }
-        }
-    }
-}
-
-/// `impl HandlerDescriptor` for a handler **with** `Dep<T>` parameters.
-/// The descriptor resolves each dependency from `Deps` at build time,
-/// constructs the `__FooResolved` struct, and subscribes it.
-pub(crate) fn gen_handler_descriptor_impl_with_deps(
+/// `impl HandlerDescriptor`: resolves each `Dep<T>` from `Deps` at build time (cloned once),
+/// constructs `handler_ty` (the unit handler struct when there are no deps), and subscribes it.
+pub(crate) fn gen_handler_descriptor_impl(
     handler_ident: &Ident,
-    resolved_ident: &Ident,
+    handler_ty: &Ident,
     event_ty: &Type,
-    attrs: &HandlerAttrs,
-    is_async: bool,
+    attrs: &PolicyAttrs,
     dep_params: &[DepParam],
 ) -> TokenStream2 {
-    let dep_resolutions: Vec<TokenStream2> = dep_params
-        .iter()
-        .map(|dp| {
-            let name = &dp.name;
-            let ty = &dp.inner_ty;
-            quote! {
-                let #name = deps.get_required::<#ty>()?.clone();
-            }
-        })
-        .collect();
+    let policy = attrs.gen_subscription_policy();
+    let subscribe_call = quote! { bus.subscribe_with_policy::<#event_ty, _, _>(handler, #policy) };
+    gen_descriptor_impl(
+        quote! { ::jaeb::HandlerDescriptor },
+        quote! { register },
+        handler_ident,
+        handler_ty,
+        dep_params,
+        subscribe_call,
+    )
+}
 
+/// `impl DeadLetterDescriptor`, built like [`gen_handler_descriptor_impl`].
+pub(crate) fn gen_dead_letter_descriptor_impl(handler_ident: &Ident, handler_ty: &Ident, dep_params: &[DepParam]) -> TokenStream2 {
+    gen_descriptor_impl(
+        quote! { ::jaeb::DeadLetterDescriptor },
+        quote! { register_dead_letter },
+        handler_ident,
+        handler_ty,
+        dep_params,
+        quote! { bus.subscribe_dead_letters(handler) },
+    )
+}
+
+fn gen_descriptor_impl(
+    descriptor_trait: TokenStream2,
+    method: TokenStream2,
+    handler_ident: &Ident,
+    handler_ty: &Ident,
+    dep_params: &[DepParam],
+    subscribe_call: TokenStream2,
+) -> TokenStream2 {
     let field_names: Vec<&Ident> = dep_params.iter().map(|dp| &dp.name).collect();
-
-    let subscribe_call = if attrs.has_subscription_policy() {
-        let policy = gen_subscription_policy(attrs, is_async);
-        quote! {
-            bus.subscribe_with_policy::<#event_ty, _, _>(handler, #policy).await
-        }
+    let field_types: Vec<&Type> = dep_params.iter().map(|dp| &dp.inner_ty).collect();
+    let deps_param = if dep_params.is_empty() {
+        quote! { _deps }
     } else {
-        quote! {
-            bus.subscribe::<#event_ty, _, _>(handler).await
-        }
+        quote! { deps }
     };
 
     quote! {
-        impl ::jaeb::HandlerDescriptor for #handler_ident {
-            fn register<'a>(
-                &'a self,
-                bus: &'a ::jaeb::EventBus,
-                deps: &'a ::jaeb::Deps,
-            ) -> ::core::pin::Pin<
-                ::std::boxed::Box<
-                    dyn ::core::future::Future<
-                            Output = ::core::result::Result<::jaeb::Subscription, ::jaeb::EventBusError>,
-                        > + ::core::marker::Send
-                        + 'a,
-                >,
-            > {
-                ::std::boxed::Box::pin(async move {
-                    #(#dep_resolutions)*
-                    let handler = #resolved_ident { #(#field_names,)* };
-                    #subscribe_call
-                })
-            }
-        }
-    }
-}
-
-/// `impl DeadLetterDescriptor` for a dead-letter handler **without** deps.
-pub(crate) fn gen_dead_letter_descriptor_impl(handler_ident: &Ident) -> TokenStream2 {
-    quote! {
-        impl ::jaeb::DeadLetterDescriptor for #handler_ident {
-            fn register_dead_letter<'a>(
-                &'a self,
-                bus: &'a ::jaeb::EventBus,
-                _deps: &'a ::jaeb::Deps,
-            ) -> ::core::pin::Pin<
-                ::std::boxed::Box<
-                    dyn ::core::future::Future<
-                            Output = ::core::result::Result<::jaeb::Subscription, ::jaeb::EventBusError>,
-                        > + ::core::marker::Send
-                        + 'a,
-                >,
-            > {
-                ::std::boxed::Box::pin(async move { bus.subscribe_dead_letters(#handler_ident).await })
-            }
-        }
-    }
-}
-
-/// `impl DeadLetterDescriptor` for a dead-letter handler **with** `Dep<T>` parameters.
-pub(crate) fn gen_dead_letter_descriptor_impl_with_deps(handler_ident: &Ident, resolved_ident: &Ident, dep_params: &[DepParam]) -> TokenStream2 {
-    let dep_resolutions: Vec<TokenStream2> = dep_params
-        .iter()
-        .map(|dp| {
-            let name = &dp.name;
-            let ty = &dp.inner_ty;
-            quote! {
-                let #name = deps.get_required::<#ty>()?.clone();
-            }
-        })
-        .collect();
-
-    let field_names: Vec<&Ident> = dep_params.iter().map(|dp| &dp.name).collect();
-
-    quote! {
-        impl ::jaeb::DeadLetterDescriptor for #handler_ident {
-            fn register_dead_letter<'a>(
-                &'a self,
-                bus: &'a ::jaeb::EventBus,
-                deps: &'a ::jaeb::Deps,
-            ) -> ::core::pin::Pin<
-                ::std::boxed::Box<
-                    dyn ::core::future::Future<
-                            Output = ::core::result::Result<::jaeb::Subscription, ::jaeb::EventBusError>,
-                        > + ::core::marker::Send
-                        + 'a,
-                >,
-            > {
-                ::std::boxed::Box::pin(async move {
-                    #(#dep_resolutions)*
-                    let handler = #resolved_ident { #(#field_names,)* };
-                    bus.subscribe_dead_letters(handler).await
-                })
+        impl #descriptor_trait for #handler_ident {
+            fn #method(
+                &self,
+                bus: &::jaeb::EventBus,
+                #deps_param: &::jaeb::Deps,
+            ) -> ::core::result::Result<::jaeb::Subscription, ::jaeb::EventBusError> {
+                // Fields are initialised inline: a `let` per dependency would let a binding
+                // named `bus`/`deps` shadow the parameters used below.
+                let handler = #handler_ty {
+                    #(#field_names: <#field_types as ::core::clone::Clone>::clone(deps.get_required::<#field_types>()?),)*
+                };
+                #subscribe_call
             }
         }
     }
 }
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
-
-fn gen_name_method(handler_name: Option<&str>) -> TokenStream2 {
-    match handler_name {
-        Some(n) => quote! {
-            fn name(&self) -> Option<&'static str> {
-                Some(#n)
-            }
-        },
-        None => quote! {},
-    }
-}
-
-fn gen_subscription_policy(attrs: &HandlerAttrs, is_async: bool) -> TokenStream2 {
-    let mut chain = if is_async {
-        quote! { ::jaeb::SubscriptionPolicy::default() }
-    } else {
-        quote! { ::jaeb::SyncSubscriptionPolicy::default() }
-    };
-
-    if let Some(r) = attrs.retries {
-        chain = quote! { #chain.with_max_retries(#r) };
-    }
-
-    if let Some(ref strategy) = attrs.retry_strategy {
-        match strategy.as_str() {
-            "fixed" => {
-                let base_ms = attrs.retry_base_ms.expect("retry_base_ms validated by attrs parser");
-                chain = quote! {
-                    #chain.with_retry_strategy(::jaeb::RetryStrategy::Fixed(
-                        ::core::time::Duration::from_millis(#base_ms),
-                    ))
-                };
-            }
-            "exponential" => {
-                let base_ms = attrs.retry_base_ms.expect("retry_base_ms validated by attrs parser");
-                let max_ms = attrs.retry_max_ms.expect("retry_max_ms validated by attrs parser");
-                chain = quote! {
-                    #chain.with_retry_strategy(::jaeb::RetryStrategy::Exponential {
-                        base: ::core::time::Duration::from_millis(#base_ms),
-                        max: ::core::time::Duration::from_millis(#max_ms),
-                    })
-                };
-            }
-            "exponential_jitter" => {
-                let base_ms = attrs.retry_base_ms.expect("retry_base_ms validated by attrs parser");
-                let max_ms = attrs.retry_max_ms.expect("retry_max_ms validated by attrs parser");
-                chain = quote! {
-                    #chain.with_retry_strategy(::jaeb::RetryStrategy::ExponentialWithJitter {
-                        base: ::core::time::Duration::from_millis(#base_ms),
-                        max: ::core::time::Duration::from_millis(#max_ms),
-                    })
-                };
-            }
-            _ => unreachable!("retry strategy validated by attrs parser"),
-        }
-    }
-
-    if let Some(dl) = attrs.dead_letter {
-        chain = quote! { #chain.with_dead_letter(#dl) };
-    }
-
-    if let Some(priority) = attrs.priority {
-        chain = quote! { #chain.with_priority(#priority) };
-    }
-
-    chain
-}
 
 fn to_pascal_case(input: &str) -> String {
     let mut out = String::new();

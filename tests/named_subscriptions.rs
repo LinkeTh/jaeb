@@ -1,8 +1,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
 
-use jaeb::{DeadLetter, EventBus, EventHandler, HandlerResult, SyncEventHandler};
+use jaeb::{DeadLetter, EventBus, EventBusError, EventHandler, HandlerResult, SyncEventHandler};
 use tokio::sync::Notify;
 
 // ── Event types ──────────────────────────────────────────────────────
@@ -15,7 +14,7 @@ struct Task(#[allow(dead_code)] String);
 struct NamedSyncHandler;
 
 impl SyncEventHandler<Task> for NamedSyncHandler {
-    fn handle(&self, _event: &Task) -> HandlerResult {
+    fn handle(&self, _event: &Task, _bus: &EventBus) -> HandlerResult {
         Err("named sync handler fails".into())
     }
 
@@ -27,7 +26,7 @@ impl SyncEventHandler<Task> for NamedSyncHandler {
 struct NamedAsyncHandler;
 
 impl EventHandler<Task> for NamedAsyncHandler {
-    async fn handle(&self, _event: &Task) -> HandlerResult {
+    async fn handle(&self, _event: &Task, _bus: &EventBus) -> HandlerResult {
         Err("named async handler fails".into())
     }
 
@@ -39,7 +38,7 @@ impl EventHandler<Task> for NamedAsyncHandler {
 struct UnnamedSyncHandler;
 
 impl SyncEventHandler<Task> for UnnamedSyncHandler {
-    fn handle(&self, _event: &Task) -> HandlerResult {
+    fn handle(&self, _event: &Task, _bus: &EventBus) -> HandlerResult {
         Err("unnamed handler fails".into())
     }
 }
@@ -47,7 +46,7 @@ impl SyncEventHandler<Task> for UnnamedSyncHandler {
 struct SuccessfulNamedHandler;
 
 impl SyncEventHandler<Task> for SuccessfulNamedHandler {
-    fn handle(&self, _event: &Task) -> HandlerResult {
+    fn handle(&self, _event: &Task, _bus: &EventBus) -> HandlerResult {
         Ok(())
     }
 
@@ -62,7 +61,7 @@ struct DeadLetterCollector {
 }
 
 impl SyncEventHandler<DeadLetter> for DeadLetterCollector {
-    fn handle(&self, event: &DeadLetter) -> HandlerResult {
+    fn handle(&self, event: &DeadLetter, _bus: &EventBus) -> HandlerResult {
         let mut guard = self.letters.lock().unwrap();
         guard.push(event.clone());
         self.notify.notify_one();
@@ -73,35 +72,27 @@ impl SyncEventHandler<DeadLetter> for DeadLetterCollector {
 // ── Tests ────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn named_sync_handler_appears_in_dead_letter() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
-    let notify = Arc::new(Notify::new());
-    let letters: Arc<Mutex<Vec<DeadLetter>>> = Arc::default();
+async fn named_sync_handler_appears_in_handler_failed() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let _ = bus.subscribe(NamedSyncHandler).expect("subscribe");
 
-    let _ = bus
-        .subscribe_dead_letters(DeadLetterCollector {
-            letters: Arc::clone(&letters),
-            notify: Arc::clone(&notify),
-        })
-        .await
-        .expect("subscribe dead letters");
-
-    let _ = bus.subscribe(NamedSyncHandler).await.expect("subscribe");
-
-    bus.publish(Task("test".into())).await.expect("publish");
-
-    tokio::time::timeout(Duration::from_secs(1), notify.notified())
-        .await
-        .expect("timed out waiting for dead letter");
-
-    let guard = letters.lock().unwrap();
-    assert_eq!(guard.len(), 1);
-    assert_eq!(guard[0].handler_name, Some("audit-logger"));
+    let err = bus.publish(Task("test".into())).await.expect_err("sync failure propagates");
+    assert!(
+        matches!(
+            err,
+            EventBusError::HandlerFailed {
+                handler_name: Some("audit-logger"),
+                ..
+            }
+        ),
+        "got {err:?}"
+    );
+    bus.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
 async fn named_async_handler_appears_in_dead_letter() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let letters: Arc<Mutex<Vec<DeadLetter>>> = Arc::default();
 
     let _ = bus
@@ -109,10 +100,9 @@ async fn named_async_handler_appears_in_dead_letter() {
             letters: Arc::clone(&letters),
             notify: Arc::new(Notify::new()),
         })
-        .await
         .expect("subscribe dead letters");
 
-    let _ = bus.subscribe(NamedAsyncHandler).await.expect("subscribe");
+    let _ = bus.subscribe(NamedAsyncHandler).expect("subscribe");
 
     bus.publish(Task("test".into())).await.expect("publish");
 
@@ -125,54 +115,46 @@ async fn named_async_handler_appears_in_dead_letter() {
 }
 
 #[tokio::test]
-async fn unnamed_handler_defaults_to_none() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
-    let notify = Arc::new(Notify::new());
-    let letters: Arc<Mutex<Vec<DeadLetter>>> = Arc::default();
+async fn unnamed_handler_defaults_to_type_name() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let _ = bus.subscribe(UnnamedSyncHandler).expect("subscribe");
 
-    let _ = bus
-        .subscribe_dead_letters(DeadLetterCollector {
-            letters: Arc::clone(&letters),
-            notify: Arc::clone(&notify),
-        })
-        .await
-        .expect("subscribe dead letters");
-
-    let _ = bus.subscribe(UnnamedSyncHandler).await.expect("subscribe");
-
-    bus.publish(Task("test".into())).await.expect("publish");
-
-    tokio::time::timeout(Duration::from_secs(1), notify.notified())
-        .await
-        .expect("timed out waiting for dead letter");
-
-    let guard = letters.lock().unwrap();
-    assert_eq!(guard.len(), 1);
-    assert_eq!(guard[0].handler_name, None);
+    let err = bus.publish(Task("test".into())).await.expect_err("sync failure propagates");
+    assert!(
+        matches!(
+            err,
+            EventBusError::HandlerFailed {
+                handler_name: Some("UnnamedSyncHandler"),
+                ..
+            }
+        ),
+        "got {err:?}"
+    );
+    bus.shutdown().await.expect("shutdown");
 }
 
 // ── Subscription / SubscriptionGuard name query tests ───────────────
 
 #[tokio::test]
 async fn subscription_name_returns_handler_name() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
-    let sub = bus.subscribe(SuccessfulNamedHandler).await.expect("subscribe");
+    let bus = EventBus::builder().build().expect("valid config");
+    let sub = bus.subscribe(SuccessfulNamedHandler).expect("subscribe");
     assert_eq!(sub.name(), Some("success-handler"), "Subscription should expose the handler name");
     bus.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
-async fn subscription_name_returns_none_for_unnamed_handler() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
-    let sub = bus.subscribe(UnnamedSyncHandler).await.expect("subscribe");
-    assert_eq!(sub.name(), None, "unnamed handler should yield None");
+async fn subscription_name_defaults_to_type_name() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let sub = bus.subscribe(UnnamedSyncHandler).expect("subscribe");
+    assert_eq!(sub.name(), Some("UnnamedSyncHandler"), "a handler without name() is named after its type");
     bus.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
 async fn subscription_guard_preserves_name() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
-    let sub = bus.subscribe(SuccessfulNamedHandler).await.expect("subscribe");
+    let bus = EventBus::builder().build().expect("valid config");
+    let sub = bus.subscribe(SuccessfulNamedHandler).expect("subscribe");
     let mut guard = sub.into_guard();
     assert_eq!(guard.name(), Some("success-handler"), "guard should expose the handler name");
     guard.disarm();
@@ -191,8 +173,69 @@ async fn middleware_subscription_name_is_none() {
         }
     }
 
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
-    let sub = bus.add_middleware(PassThrough).await.expect("add_middleware");
+    let bus = EventBus::builder().build().expect("valid config");
+    let sub = bus.add_middleware(PassThrough).expect("add_middleware");
     assert_eq!(sub.name(), None, "middleware subscriptions should have no name");
+    bus.shutdown().await.expect("shutdown");
+}
+
+#[derive(Clone)]
+struct Unnamed;
+
+#[tokio::test]
+async fn policy_name_names_closure_listener() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let sub = bus
+        .subscribe_with_policy(
+            |_: &Unnamed, _: &EventBus| -> HandlerResult { Ok(()) },
+            bus.default_policy().with_name("closure-listener"),
+        )
+        .expect("subscribe");
+    assert_eq!(sub.name(), Some("closure-listener"));
+    let stats = bus.stats();
+    let infos = &stats.subscriptions_by_event[std::any::type_name::<Unnamed>()];
+    assert_eq!(infos[0].name, Some("closure-listener"));
+}
+
+#[tokio::test]
+async fn default_policy_name_is_ignored() {
+    let bus = EventBus::builder()
+        .default_subscription_policy(jaeb::SubscriptionPolicy::default().with_name("everyone"))
+        .build()
+        .expect("valid config");
+    assert_eq!(bus.default_policy().name, None);
+    let sub = bus.subscribe(|_: &Unnamed, _: &EventBus| -> HandlerResult { Ok(()) }).expect("subscribe");
+    assert_eq!(sub.name(), None);
+}
+
+#[tokio::test]
+async fn empty_name_means_no_name() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let sub = bus
+        .subscribe_with_policy(
+            |_: &Unnamed, _: &EventBus| -> HandlerResult { Ok(()) },
+            bus.default_policy().with_name(""),
+        )
+        .expect("subscribe");
+    assert_eq!(sub.name(), None);
+    bus.shutdown().await.expect("shutdown");
+}
+
+fn plain_fn_handler(_: &Unnamed, _: &EventBus) -> HandlerResult {
+    Ok(())
+}
+
+#[tokio::test]
+async fn fn_item_is_named_and_closures_are_not() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let by_fn = bus.subscribe(plain_fn_handler).expect("subscribe fn item");
+    assert_eq!(by_fn.name(), Some("plain_fn_handler"));
+    let by_closure = bus
+        .subscribe(|_: &Unnamed, _: &EventBus| -> HandlerResult { Ok(()) })
+        .expect("subscribe closure");
+    assert_eq!(by_closure.name(), None);
+    type BoxedHandler = Box<dyn Fn(&Unnamed, &EventBus) -> HandlerResult + Send + Sync>;
+    let boxed: BoxedHandler = Box::new(|_, _| Ok(()));
+    assert_eq!(bus.subscribe(boxed).expect("subscribe boxed closure").name(), None);
     bus.shutdown().await.expect("shutdown");
 }

@@ -3,11 +3,3 @@ error: DeadLetter listeners must be synchronous — remove `async` (subscribe_de
   |
 7 | async fn on_dead_letter(event: &DeadLetter) -> HandlerResult {
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-warning: unused imports: `DeadLetter` and `HandlerResult`
- --> tests/compile_fail/async_dead_letter.rs:3:12
-  |
-3 | use jaeb::{DeadLetter, HandlerResult};
-  |            ^^^^^^^^^^  ^^^^^^^^^^^^^
-  |
-  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

@@ -1,0 +1,5 @@
+error: event parameter must be a reference: `event: &EventType`
+ --> tests/compile_fail/handler_mutable_event_ref.rs:9:26
+  |
+9 | async fn on_event(event: &mut MyEvent) -> HandlerResult {
+  |                          ^^^^^^^^^^^^

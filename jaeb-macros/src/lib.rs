@@ -1,29 +1,27 @@
 //! Proc macros for `jaeb` handler generation and registration.
 
-mod attrs;
 mod codegen;
 mod validate;
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{format_ident, quote};
-use syn::{FnArg, ItemFn, ReturnType, parse_macro_input};
+use quote::quote;
+use syn::ext::IdentExt;
+use syn::{ItemFn, parse_macro_input};
 
-use attrs::HandlerAttrs;
 use codegen::{
-    gen_async_handler_impl, gen_async_handler_impl_resolved, gen_dead_letter_descriptor_impl, gen_dead_letter_descriptor_impl_with_deps,
-    gen_handler_descriptor_impl, gen_handler_descriptor_impl_with_deps, gen_resolved_struct, gen_sync_handler_impl, gen_sync_handler_impl_resolved,
-    handler_struct_ident, resolved_struct_ident,
+    borrow_dep_params, gen_dead_letter_descriptor_impl, gen_handler_descriptor_impl, gen_handler_impl, gen_resolved_struct, handler_struct_ident,
+    resolved_struct_ident,
 };
-use validate::{extract_ref_type, is_dead_letter_type, is_handler_result_type, parse_dep_params};
+use jaeb_macro_support::{PolicyAttrs, call_ident_at_return_type, check_signature, extract_event_type, is_dead_letter_type};
+use validate::parse_dep_params;
 
 /// Marks a free function as a jaeb event handler and generates a companion
-/// handler struct that implements [`HandlerDescriptor`](::jaeb::HandlerDescriptor).
+/// handler struct that implements `HandlerDescriptor`.
 ///
-/// The macro emits:
-/// - A `#[doc(hidden)]` struct named `<FunctionNamePascalCase>Handler`.
-/// - A same-name `const` matching the original function name, so you can pass
-///   the handler to the builder using the function name directly.
+/// The macro keeps the function as written (callable under its own name, e.g. from
+/// unit tests) and emits a struct named after it in PascalCase plus `Handler`
+/// (`fn on_order` → `OnOrderHandler`). Register that struct with the builder.
 ///
 /// # Async handler
 ///
@@ -34,9 +32,8 @@ use validate::{extract_ref_type, is_dead_letter_type, is_handler_result_type, pa
 /// }
 ///
 /// let bus = EventBus::builder()
-///     .handler(on_order)   // pass the function name directly
-///     .build()
-///     .await?;
+///     .handler(OnOrderHandler)   // the generated <PascalCase>Handler struct
+///     .build()?;
 /// ```
 ///
 /// # Sync handler
@@ -48,36 +45,58 @@ use validate::{extract_ref_type, is_dead_letter_type, is_handler_result_type, pa
 /// }
 ///
 /// let bus = EventBus::builder()
-///     .handler(audit)
-///     .build()
-///     .await?;
+///     .handler(AuditHandler)
+///     .build()?;
 /// ```
 ///
 /// # Policy attributes
 ///
+/// Unset attributes keep the bus default policy
+/// (`EventBusBuilder::default_subscription_policy`, which never sets retries). `order` follows Spring
+/// `@Order`: lower runs first (default 0). `retry_if = path::to_fn` names a
+/// `fn(&(dyn Error + Send + Sync)) -> bool` that decides per error whether to
+/// retry (requires `retries`). `timeout_ms = N` (async only) overrides the bus
+/// `handler_timeout` for this listener.
+///
+/// `retry_strategy` is one of `"fixed"` (needs `retry_base_ms`), `"exponential"`
+/// or `"exponential_jitter"` (both need `retry_base_ms` and `retry_max_ms`); all
+/// retry attributes require `retries`. Without `retry_strategy`, retries wait 100 ms.
+///
+/// The return type must be written out; the compiler checks it, so aliases of
+/// `HandlerResult` (e.g. `Result<(), HandlerError>`) work.
+///
+/// The generated struct has the function's visibility: make the function
+/// `pub(crate)` to register its handler from another module of the same crate,
+/// or `pub` (with public event types) to register it from `main.rs` or `tests/`
+/// next to a library, which are separate crates. Plain `pub` warns when the
+/// event type is private.
+///
 /// ```rust,ignore
-/// #[handler(retries = 3, retry_strategy = "fixed", retry_base_ms = 100, dead_letter = true, priority = 10)]
+/// #[handler(retries = 3, retry_strategy = "fixed", retry_base_ms = 100, dead_letter = true, order = -1)]
 /// async fn flaky(event: &OrderPlaced) -> HandlerResult {
 ///     Ok(())
 /// }
 ///
 /// let bus = EventBus::builder()
-///     .handler(flaky)
-///     .build()
-///     .await?;
+///     .handler(FlakyHandler)
+///     .build()?;
 /// ```
 ///
 /// # Dependency injection with `Dep<T>`
 ///
-/// Handlers can declare [`Dep<T>`](::jaeb::Dep) parameters (position 1 and
-/// onward) to receive dependencies resolved from the [`Deps`](::jaeb::Deps)
-/// container at build time. Each `T` is cloned per invocation, so use
-/// `Arc<T>` for non-`Clone` types.
+/// Handlers can declare `Dep<T>` parameters (position 1 and onward) to receive
+/// dependencies resolved from the `Deps`
+/// container at build time. Each `T` must be `Clone`: it is cloned once out of
+/// `Deps` when the bus is built, then lent to the handler by reference on every
+/// event (no per-event clone).
 ///
 /// Two syntax forms are supported:
-/// - `Dep(name): Dep<T>` — destructured; `name` binds directly to the inner `T`.
-/// - `name: Dep<T>` — plain identifier; `name` is the whole `Dep<T>` wrapper
-///   (access inner value via `name.0`).
+/// - `Dep(name): Dep<T>` (recommended) — destructured; `name` binds to `&T`.
+/// - `name: Dep<T>` — plain identifier; `name` is a `Dep<&T>` wrapper
+///   (access the inner `&T` via `name.0` or deref).
+///
+/// Either way the function's parameter is rewritten to `Dep<&T>`, so a direct
+/// call passes a borrow: `process_order(&event, Dep(&db))`.
 ///
 /// ```rust,ignore
 /// #[handler]
@@ -87,43 +106,59 @@ use validate::{extract_ref_type, is_dead_letter_type, is_handler_result_type, pa
 /// }
 ///
 /// let bus = EventBus::builder()
-///     .handler(process_order)
+///     .handler(ProcessOrderHandler)
 ///     .deps(Deps::new().insert(Arc::new(db_pool)))
-///     .build()
-///     .await?;
+///     .build()?;
 /// ```
 ///
 /// A missing dependency causes `build()` to return
-/// [`EventBusError::MissingDependency`](::jaeb::EventBusError::MissingDependency).
+/// `EventBusError::MissingDependency`.
+///
+/// # Publishing follow-up events
+///
+/// Declare one `bus: &EventBus` parameter (anywhere after the event) to get the
+/// bus that dispatched the event:
+///
+/// ```rust,ignore
+/// #[handler]
+/// async fn ship(event: &OrderPlaced, bus: &EventBus, Dep(db): Dep<Arc<DbPool>>) -> HandlerResult {
+///     bus.publish(OrderShipped { id: event.id }).await?;
+///     Ok(())
+/// }
+/// ```
+///
+/// Sync handlers cannot `.await`; use `bus.publish_detached(..)` there.
 ///
 /// # Dead-letter handlers
 ///
-/// Handlers for [`DeadLetter`](::jaeb::DeadLetter) events **must** use
+/// Handlers for `DeadLetter` events **must** use
 /// [`#[dead_letter_handler]`](dead_letter_handler) instead. Using `#[handler]`
 /// on a function that takes `&DeadLetter` is a compile-time error.
 #[proc_macro_attribute]
 pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let attrs = parse_macro_input!(attr as HandlerAttrs);
     let func = parse_macro_input!(item as ItemFn);
+    let attrs = match syn::parse::<PolicyAttrs>(attr) {
+        Ok(attrs) => attrs,
+        Err(err) => return error_with_fn(&func, &err),
+    };
 
-    match expand_handler(attrs, func) {
+    match expand_handler(attrs, func.clone()) {
         Ok(tokens) => tokens.into(),
-        Err(err) => err.to_compile_error().into(),
+        Err(err) => error_with_fn(&func, &err),
     }
 }
 
 /// Marks a free function as a jaeb dead-letter handler and generates a
 /// companion handler struct that implements
-/// [`DeadLetterDescriptor`](::jaeb::DeadLetterDescriptor).
+/// `DeadLetterDescriptor`.
 ///
 /// The function **must** be synchronous and take `&DeadLetter` as its first
 /// parameter. Subscription-policy attributes (`retries`, `retry_strategy`,
-/// etc.) are not supported.
+/// etc.) are not supported; only `name = ".."` is accepted.
 ///
-/// The macro emits:
-/// - A `#[doc(hidden)]` struct named `<FunctionNamePascalCase>Handler`.
-/// - A same-name `const` matching the original function name, so you can pass
-///   the handler to the builder using the function name directly.
+/// The macro keeps the function as written (callable under its own name, e.g. from
+/// unit tests) and emits a struct named after it in PascalCase plus `Handler`
+/// (`fn on_order` → `OnOrderHandler`). Register that struct with the builder.
 ///
 /// ```rust,ignore
 /// #[dead_letter_handler]
@@ -133,14 +168,13 @@ pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// }
 ///
 /// let bus = EventBus::builder()
-///     .dead_letter(on_dead_letter)   // pass the function name directly
-///     .build()
-///     .await?;
+///     .dead_letter(OnDeadLetterHandler)   // the generated <PascalCase>Handler struct
+///     .build()?;
 /// ```
 ///
 /// # Dependency injection with `Dep<T>`
 ///
-/// Like `#[handler]`, dead-letter handlers can declare [`Dep<T>`](::jaeb::Dep)
+/// Like `#[handler]`, dead-letter handlers can declare `Dep<T>`
 /// parameters to receive build-time dependencies:
 ///
 /// ```rust,ignore
@@ -152,54 +186,30 @@ pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_attribute]
 pub fn dead_letter_handler(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let attrs = parse_macro_input!(attr as HandlerAttrs);
     let func = parse_macro_input!(item as ItemFn);
+    let attrs = match syn::parse::<PolicyAttrs>(attr) {
+        Ok(attrs) => attrs,
+        Err(err) => return error_with_fn(&func, &err),
+    };
 
-    match expand_dead_letter_handler(attrs, func) {
+    match expand_dead_letter_handler(attrs, func.clone()) {
         Ok(tokens) => tokens.into(),
-        Err(err) => err.to_compile_error().into(),
+        Err(err) => error_with_fn(&func, &err),
     }
 }
 
-fn expand_handler(attrs: HandlerAttrs, func: ItemFn) -> syn::Result<TokenStream2> {
-    if func.sig.inputs.first().is_some_and(|arg| matches!(arg, FnArg::Receiver(_))) {
-        return Err(syn::Error::new_spanned(
-            &func.sig,
-            "#[handler] can only be applied to free functions, not methods",
-        ));
-    }
+fn error_with_fn(func: &ItemFn, err: &syn::Error) -> TokenStream {
+    jaeb_macro_support::error_with_fn(func, err).into()
+}
 
-    if func.sig.inputs.is_empty() {
-        return Err(syn::Error::new_spanned(
-            &func.sig,
-            "#[handler] function must have at least one parameter (the event)",
-        ));
-    }
-
-    if matches!(func.sig.output, ReturnType::Default) {
-        return Err(syn::Error::new_spanned(
-            &func.sig,
-            "#[handler] function must have an explicit return type (-> HandlerResult)",
-        ));
-    }
-
-    if let ReturnType::Type(_, ref ty) = func.sig.output
-        && !is_handler_result_type(ty)
-    {
-        return Err(syn::Error::new_spanned(ty, "#[handler] function must return `HandlerResult`"));
-    }
+fn expand_handler(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<TokenStream2> {
+    check_signature(&func.sig, "#[handler]", "at least one parameter (the event)")?;
 
     let is_async = func.sig.asyncness.is_some();
     let fn_name = &func.sig.ident;
-    let fn_name_str = fn_name.to_string();
+    let fn_name_str = fn_name.unraw().to_string();
 
-    let first_param = func.sig.inputs.first().expect("validated non-empty");
-    let FnArg::Typed(event_pat_ty) = first_param else {
-        return Err(syn::Error::new_spanned(first_param, "first parameter must be the event (not `self`)"));
-    };
-
-    let event_ty = extract_ref_type(&event_pat_ty.ty)
-        .ok_or_else(|| syn::Error::new_spanned(&event_pat_ty.ty, "event parameter must be a reference: `event: &EventType`"))?;
+    let event_ty = extract_event_type(&func.sig, "`event: &EventType`")?;
 
     if is_dead_letter_type(event_ty) {
         return Err(syn::Error::new_spanned(
@@ -208,150 +218,49 @@ fn expand_handler(attrs: HandlerAttrs, func: ItemFn) -> syn::Result<TokenStream2
         ));
     }
 
+    if !is_async {
+        attrs.reject_async_only_on_sync()?;
+    }
+
     // Parse optional Dep<T> parameters (position 1+).
-    let dep_params = parse_dep_params(&func.sig.inputs)?;
+    let (dep_params, bus_pos) = parse_dep_params(&func.sig.inputs)?;
     let has_deps = !dep_params.is_empty();
 
-    if (attrs.retry_base_ms.is_some() || attrs.retry_max_ms.is_some()) && attrs.retry_strategy.is_none() {
-        return Err(syn::Error::new_spanned(
-            &func.sig,
-            "`retry_base_ms` and `retry_max_ms` require `retry_strategy`; add `retry_strategy = \"exponential\"` (or `\"exponential_jitter\"` / `\"fixed\")",
-        ));
-    }
+    let handler_name = attrs.listener_name(&fn_name_str);
 
-    if let Some(ref strategy) = attrs.retry_strategy {
-        match strategy.as_str() {
-            "exponential" | "exponential_jitter" => {
-                if attrs.retry_base_ms.is_none() || attrs.retry_max_ms.is_none() {
-                    return Err(syn::Error::new_spanned(
-                        &func.sig,
-                        format!("`retry_strategy = \"{strategy}\"` requires both `retry_base_ms` and `retry_max_ms`"),
-                    ));
-                }
-            }
-            "fixed" => {
-                if attrs.retry_base_ms.is_none() {
-                    return Err(syn::Error::new_spanned(
-                        &func.sig,
-                        "`retry_strategy = \"fixed\"` requires `retry_base_ms`",
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if attrs.has_retry_strategy_attrs() && attrs.retries.is_none() {
-        return Err(syn::Error::new_spanned(
-            &func.sig,
-            "retry strategy attributes have no effect without `retries`; add `retries = N` or remove retry-related attributes",
-        ));
-    }
-
-    if !is_async && (attrs.retries.is_some() || attrs.has_retry_strategy_attrs()) {
-        return Err(syn::Error::new_spanned(
-            &func.sig,
-            "`retries` and retry strategy attributes are only supported on async handlers — sync handlers execute exactly once (failures produce dead letters when enabled)",
-        ));
-    }
-
-    let handler_name: Option<&str> = match &attrs.name {
-        Some(n) if n.is_empty() => None,
-        Some(n) => Some(n.as_str()),
-        None => Some(fn_name_str.as_str()),
-    };
-
-    let handler_ident = handler_struct_ident(fn_name);
-    // Preserve the original function's visibility so the const and struct match it.
+    let handler_ident = handler_struct_ident(fn_name)?;
+    // The struct matches the function's visibility; the function stays callable under its own name.
     let vis = &func.vis;
-
-    // Rename the inner function to avoid a name clash between the emitted
-    // function and the same-name const we generate below.  The inner function
-    // is forced to private visibility because it is an implementation detail;
-    // the public surface is the const and the struct.
-    let inner_fn_ident = format_ident!("__jaeb_{}", fn_name);
     let mut inner_func = func.clone();
-    inner_func.sig.ident = inner_fn_ident.clone();
-    inner_func.vis = syn::Visibility::Inherited;
 
-    if has_deps {
-        let resolved_ident = resolved_struct_ident(fn_name);
-        let resolved_struct = gen_resolved_struct(&resolved_ident, &dep_params);
-        let handler_impl = if is_async {
-            gen_async_handler_impl_resolved(&resolved_ident, event_ty, &inner_fn_ident, &dep_params, handler_name)
-        } else {
-            gen_sync_handler_impl_resolved(&resolved_ident, event_ty, &inner_fn_ident, &dep_params, handler_name)
-        };
-        let descriptor_impl = gen_handler_descriptor_impl_with_deps(&handler_ident, &resolved_ident, event_ty, &attrs, is_async, &dep_params);
-
-        Ok(quote! {
-            #[allow(dead_code)]
-            #inner_func
-
-            #resolved_struct
-
-            #handler_impl
-
-            #[doc(hidden)]
-            #vis struct #handler_ident;
-
-            #descriptor_impl
-
-            #[allow(non_upper_case_globals)]
-            #vis const #fn_name: #handler_ident = #handler_ident;
-        })
+    // With deps, a private `__FooResolved` struct holds them and is the registered handler.
+    let resolved_ident = resolved_struct_ident(fn_name);
+    let (handler_ty, resolved_struct) = if has_deps {
+        borrow_dep_params(&mut inner_func);
+        (&resolved_ident, gen_resolved_struct(&resolved_ident, &dep_params))
     } else {
-        let handler_impl = if is_async {
-            gen_async_handler_impl(&handler_ident, event_ty, &inner_fn_ident, handler_name)
-        } else {
-            gen_sync_handler_impl(&handler_ident, event_ty, &inner_fn_ident, handler_name)
-        };
-        let descriptor_impl = gen_handler_descriptor_impl(&handler_ident, event_ty, &attrs, is_async);
+        (&handler_ident, quote! {})
+    };
+    let call_ident = call_ident_at_return_type(fn_name, &func.sig.output);
+    let handler_impl = gen_handler_impl(is_async, handler_ty, event_ty, &call_ident, &dep_params, handler_name, bus_pos);
+    let descriptor_impl = gen_handler_descriptor_impl(&handler_ident, handler_ty, event_ty, &attrs, &dep_params);
 
-        Ok(quote! {
-            #[allow(dead_code)]
-            #inner_func
+    Ok(quote! {
+        #inner_func
 
-            #[doc(hidden)]
-            #vis struct #handler_ident;
+        #resolved_struct
 
-            #handler_impl
+        #[doc = ::core::concat!("Generated descriptor for [`", ::core::stringify!(#fn_name), "`]; register it with the `EventBus` builder.")]
+        #vis struct #handler_ident;
 
-            #descriptor_impl
+        #handler_impl
 
-            #[allow(non_upper_case_globals)]
-            #vis const #fn_name: #handler_ident = #handler_ident;
-        })
-    }
+        #descriptor_impl
+    })
 }
 
-fn expand_dead_letter_handler(attrs: HandlerAttrs, func: ItemFn) -> syn::Result<TokenStream2> {
-    if func.sig.inputs.first().is_some_and(|arg| matches!(arg, FnArg::Receiver(_))) {
-        return Err(syn::Error::new_spanned(
-            &func.sig,
-            "#[dead_letter_handler] can only be applied to free functions, not methods",
-        ));
-    }
-
-    if func.sig.inputs.is_empty() {
-        return Err(syn::Error::new_spanned(
-            &func.sig,
-            "#[dead_letter_handler] function must have one parameter: `event: &DeadLetter`",
-        ));
-    }
-
-    if matches!(func.sig.output, ReturnType::Default) {
-        return Err(syn::Error::new_spanned(
-            &func.sig,
-            "#[dead_letter_handler] function must have an explicit return type (-> HandlerResult)",
-        ));
-    }
-
-    if let ReturnType::Type(_, ref ty) = func.sig.output
-        && !is_handler_result_type(ty)
-    {
-        return Err(syn::Error::new_spanned(ty, "#[dead_letter_handler] function must return `HandlerResult`"));
-    }
+fn expand_dead_letter_handler(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<TokenStream2> {
+    check_signature(&func.sig, "#[dead_letter_handler]", "one parameter: `event: &DeadLetter`")?;
 
     if func.sig.asyncness.is_some() {
         return Err(syn::Error::new_spanned(
@@ -360,93 +269,59 @@ fn expand_dead_letter_handler(attrs: HandlerAttrs, func: ItemFn) -> syn::Result<
         ));
     }
 
-    if attrs.has_subscription_policy() {
-        return Err(syn::Error::new_spanned(
-            &func.sig,
-            "subscription policy attributes (retries, retry_strategy, retry_base_ms, retry_max_ms, dead_letter, priority) are not supported on dead-letter handlers",
-        ));
-    }
+    attrs.reject_subscription_policy("dead-letter handlers")?;
 
     let fn_name = &func.sig.ident;
-    let fn_name_str = fn_name.to_string();
+    let fn_name_str = fn_name.unraw().to_string();
 
-    let first_param = func.sig.inputs.first().expect("validated non-empty");
-    let FnArg::Typed(event_pat_ty) = first_param else {
-        return Err(syn::Error::new_spanned(first_param, "first parameter must be the event (not `self`)"));
-    };
-
-    let event_ty = extract_ref_type(&event_pat_ty.ty)
-        .ok_or_else(|| syn::Error::new_spanned(&event_pat_ty.ty, "event parameter must be a reference: `event: &DeadLetter`"))?;
+    let event_ty = extract_event_type(&func.sig, "`event: &DeadLetter`")?;
 
     if !is_dead_letter_type(event_ty) {
         return Err(syn::Error::new_spanned(
-            &event_pat_ty.ty,
+            event_ty,
             "#[dead_letter_handler] first parameter must be `&DeadLetter`",
         ));
     }
 
     // Parse optional Dep<T> parameters (position 1+).
-    let dep_params = parse_dep_params(&func.sig.inputs)?;
+    let (dep_params, bus_pos) = parse_dep_params(&func.sig.inputs)?;
     let has_deps = !dep_params.is_empty();
 
-    let handler_name: Option<&str> = match &attrs.name {
-        Some(n) if n.is_empty() => None,
-        Some(n) => Some(n.as_str()),
-        None => Some(fn_name_str.as_str()),
-    };
-
-    let handler_ident = handler_struct_ident(fn_name);
-    // Preserve the original function's visibility so the const and struct match it.
-    let vis = &func.vis;
-
-    // Rename the inner function to avoid a name clash between the emitted
-    // function and the same-name const we generate below.  The inner function
-    // is forced to private visibility because it is an implementation detail;
-    // the public surface is the const and the struct.
-    let inner_fn_ident = format_ident!("__jaeb_{}", fn_name);
-    let mut inner_func = func.clone();
-    inner_func.sig.ident = inner_fn_ident.clone();
-    inner_func.vis = syn::Visibility::Inherited;
-
-    if has_deps {
-        let resolved_ident = resolved_struct_ident(fn_name);
-        let resolved_struct = gen_resolved_struct(&resolved_ident, &dep_params);
-        let sync_impl = gen_sync_handler_impl_resolved(&resolved_ident, event_ty, &inner_fn_ident, &dep_params, handler_name);
-        let descriptor_impl = gen_dead_letter_descriptor_impl_with_deps(&handler_ident, &resolved_ident, &dep_params);
-
-        Ok(quote! {
-            #[allow(dead_code)]
-            #inner_func
-
-            #resolved_struct
-
-            #sync_impl
-
-            #[doc(hidden)]
-            #vis struct #handler_ident;
-
-            #descriptor_impl
-
-            #[allow(non_upper_case_globals)]
-            #vis const #fn_name: #handler_ident = #handler_ident;
-        })
-    } else {
-        let sync_impl = gen_sync_handler_impl(&handler_ident, event_ty, &inner_fn_ident, handler_name);
-        let descriptor_impl = gen_dead_letter_descriptor_impl(&handler_ident);
-
-        Ok(quote! {
-            #[allow(dead_code)]
-            #inner_func
-
-            #[doc(hidden)]
-            #vis struct #handler_ident;
-
-            #sync_impl
-
-            #descriptor_impl
-
-            #[allow(non_upper_case_globals)]
-            #vis const #fn_name: #handler_ident = #handler_ident;
-        })
+    if bus_pos.is_some() {
+        return Err(syn::Error::new_spanned(
+            &func.sig,
+            "#[dead_letter_handler] functions cannot declare a `bus: &EventBus` parameter — dead-letter handlers run in a controlled re-publish context and bus access is intentionally restricted",
+        ));
     }
+
+    let handler_name = attrs.listener_name(&fn_name_str);
+
+    let handler_ident = handler_struct_ident(fn_name)?;
+    // The struct matches the function's visibility; the function stays callable under its own name.
+    let vis = &func.vis;
+    let mut inner_func = func.clone();
+
+    let resolved_ident = resolved_struct_ident(fn_name);
+    let (handler_ty, resolved_struct) = if has_deps {
+        borrow_dep_params(&mut inner_func);
+        (&resolved_ident, gen_resolved_struct(&resolved_ident, &dep_params))
+    } else {
+        (&handler_ident, quote! {})
+    };
+    let call_ident = call_ident_at_return_type(fn_name, &func.sig.output);
+    let sync_impl = gen_handler_impl(false, handler_ty, event_ty, &call_ident, &dep_params, handler_name, None);
+    let descriptor_impl = gen_dead_letter_descriptor_impl(&handler_ident, handler_ty, &dep_params);
+
+    Ok(quote! {
+        #inner_func
+
+        #resolved_struct
+
+        #[doc = ::core::concat!("Generated descriptor for [`", ::core::stringify!(#fn_name), "`]; register it with the `EventBus` builder.")]
+        #vis struct #handler_ident;
+
+        #sync_impl
+
+        #descriptor_impl
+    })
 }

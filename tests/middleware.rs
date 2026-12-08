@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jaeb::{
-    EventBus, EventBusError, HandlerResult, Middleware, MiddlewareDecision, SyncEventHandler, SyncMiddleware, TypedMiddleware, TypedSyncMiddleware,
+    EventBus, EventBusError, EventHandler, HandlerResult, Middleware, MiddlewareDecision, SyncEventHandler, SyncMiddleware, TypedMiddleware,
+    TypedSyncMiddleware,
 };
 
 #[derive(Clone)]
@@ -32,10 +33,21 @@ impl SyncMiddleware for RejectAll {
     }
 }
 
+struct NamedReject(&'static str, &'static str);
+impl SyncMiddleware for NamedReject {
+    fn process(&self, name: &'static str, _event: &(dyn Any + Send + Sync)) -> MiddlewareDecision {
+        if name == self.0 {
+            MiddlewareDecision::Reject(self.1.to_string())
+        } else {
+            MiddlewareDecision::Continue
+        }
+    }
+}
+
 struct Counter(Arc<AtomicUsize>);
 
 impl SyncEventHandler<Ping> for Counter {
-    fn handle(&self, _event: &Ping) -> HandlerResult {
+    fn handle(&self, _event: &Ping, _bus: &EventBus) -> HandlerResult {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -44,7 +56,7 @@ impl SyncEventHandler<Ping> for Counter {
 struct PongCounter(Arc<AtomicUsize>);
 
 impl SyncEventHandler<Pong> for PongCounter {
-    fn handle(&self, _event: &Pong) -> HandlerResult {
+    fn handle(&self, _event: &Pong, _bus: &EventBus) -> HandlerResult {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -119,8 +131,16 @@ struct TypedAsyncOrderTracker {
 struct AlwaysFailPing;
 
 impl SyncEventHandler<Ping> for AlwaysFailPing {
-    fn handle(&self, _event: &Ping) -> HandlerResult {
+    fn handle(&self, _event: &Ping, _bus: &EventBus) -> HandlerResult {
         Err("sync failure".into())
+    }
+}
+
+struct AlwaysFailPingAsync;
+
+impl EventHandler<Ping> for AlwaysFailPingAsync {
+    async fn handle(&self, _event: &Ping, _bus: &EventBus) -> HandlerResult {
+        Err("async failure".into())
     }
 }
 
@@ -129,7 +149,7 @@ struct DeadLetterCounter {
 }
 
 impl SyncEventHandler<jaeb::DeadLetter> for DeadLetterCounter {
-    fn handle(&self, _event: &jaeb::DeadLetter) -> HandlerResult {
+    fn handle(&self, _event: &jaeb::DeadLetter, _bus: &EventBus) -> HandlerResult {
         self.count.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -148,11 +168,11 @@ impl TypedMiddleware<Ping> for TypedAsyncOrderTracker {
 
 #[tokio::test]
 async fn middleware_continues_handlers_fire() {
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let count = Arc::new(AtomicUsize::new(0));
 
-    let _mw = bus.add_sync_middleware(AllowAll).await.expect("add middleware");
-    let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).await.expect("subscribe");
+    let _mw = bus.add_sync_middleware(AllowAll).expect("add middleware");
+    let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).expect("subscribe");
 
     bus.publish(Ping).await.expect("publish should succeed");
     bus.shutdown().await.expect("shutdown");
@@ -162,15 +182,15 @@ async fn middleware_continues_handlers_fire() {
 
 #[tokio::test]
 async fn middleware_rejects_handlers_do_not_fire() {
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let count = Arc::new(AtomicUsize::new(0));
 
-    let _mw = bus.add_sync_middleware(RejectAll("blocked".into())).await.expect("add middleware");
-    let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).await.expect("subscribe");
+    let _mw = bus.add_sync_middleware(RejectAll("blocked".into())).expect("add middleware");
+    let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).expect("subscribe");
 
     let err = bus.publish(Ping).await.unwrap_err();
     assert!(
-        matches!(err, EventBusError::MiddlewareRejected(ref reason) if reason == "blocked"),
+        matches!(err, EventBusError::MiddlewareRejected { ref reason, .. } if reason == "blocked"),
         "expected MiddlewareRejected, got: {err:?}"
     );
 
@@ -180,7 +200,7 @@ async fn middleware_rejects_handlers_do_not_fire() {
 
 #[tokio::test]
 async fn middleware_ordering_fifo() {
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let log = Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
     let count = Arc::new(AtomicUsize::new(0));
 
@@ -189,7 +209,6 @@ async fn middleware_ordering_fifo() {
             id: "first",
             log: Arc::clone(&log),
         })
-        .await
         .expect("add middleware 1");
 
     let _mw2 = bus
@@ -197,10 +216,9 @@ async fn middleware_ordering_fifo() {
             id: "second",
             log: Arc::clone(&log),
         })
-        .await
         .expect("add middleware 2");
 
-    let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).await.expect("subscribe");
+    let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).expect("subscribe");
 
     bus.publish(Ping).await.expect("publish");
     bus.shutdown().await.expect("shutdown");
@@ -212,18 +230,18 @@ async fn middleware_ordering_fifo() {
 
 #[tokio::test]
 async fn middleware_removal() {
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let count = Arc::new(AtomicUsize::new(0));
 
-    let mw_sub = bus.add_sync_middleware(RejectAll("blocked".into())).await.expect("add middleware");
-    let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).await.expect("subscribe");
+    let mw_sub = bus.add_sync_middleware(RejectAll("blocked".into())).expect("add middleware");
+    let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).expect("subscribe");
 
     // Should be rejected.
     let err = bus.publish(Ping).await.unwrap_err();
-    assert!(matches!(err, EventBusError::MiddlewareRejected(_)));
+    assert!(matches!(err, EventBusError::MiddlewareRejected { .. }));
 
     // Remove the middleware.
-    let removed = mw_sub.unsubscribe().await.expect("unsubscribe middleware");
+    let removed = mw_sub.unsubscribe().expect("unsubscribe middleware");
     assert!(removed, "middleware should have been found and removed");
 
     // Now publish should succeed.
@@ -253,15 +271,15 @@ async fn middleware_with_downcast() {
         }
     }
 
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
-    let _mw = bus.add_sync_middleware(OnlyAllowImportant).await.expect("add middleware");
+    let bus = EventBus::builder().build().expect("valid config");
+    let _mw = bus.add_sync_middleware(OnlyAllowImportant).expect("add middleware");
 
     // ImportantEvent(5) should pass.
     bus.publish(ImportantEvent(5)).await.expect("low value should pass");
 
     // ImportantEvent(20) should be rejected.
     let err = bus.publish(ImportantEvent(20)).await.unwrap_err();
-    assert!(matches!(err, EventBusError::MiddlewareRejected(ref r) if r == "value too high"));
+    assert!(matches!(err, EventBusError::MiddlewareRejected { reason: ref r, .. } if r == "value too high"));
 
     // IgnoredEvent should pass (not an ImportantEvent, middleware says Continue).
     bus.publish(IgnoredEvent).await.expect("ignored event should pass");
@@ -280,11 +298,11 @@ async fn async_middleware_works() {
         }
     }
 
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let count = Arc::new(AtomicUsize::new(0));
 
-    let _mw = bus.add_middleware(AsyncAllow).await.expect("add async middleware");
-    let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).await.expect("subscribe");
+    let _mw = bus.add_middleware(AsyncAllow).expect("add async middleware");
+    let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).expect("subscribe");
 
     bus.publish(Ping).await.expect("publish");
     bus.shutdown().await.expect("shutdown");
@@ -301,35 +319,28 @@ async fn async_middleware_rejects() {
         }
     }
 
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
-    let _mw = bus.add_middleware(AsyncReject).await.expect("add async middleware");
+    let bus = EventBus::builder().build().expect("valid config");
+    let _mw = bus.add_middleware(AsyncReject).expect("add async middleware");
 
     let err = bus.publish(Ping).await.unwrap_err();
-    assert!(matches!(err, EventBusError::MiddlewareRejected(ref r) if r == "async rejection"));
+    assert!(matches!(err, EventBusError::MiddlewareRejected { reason: ref r, .. } if r == "async rejection"));
 
     bus.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
 async fn typed_middleware_runs_for_matching_event_only() {
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let typed_hits = Arc::new(AtomicUsize::new(0));
     let ping_count = Arc::new(AtomicUsize::new(0));
     let pong_count = Arc::new(AtomicUsize::new(0));
 
     let _typed = bus
         .add_typed_sync_middleware::<Ping, _>(TypedPingCounter(Arc::clone(&typed_hits)))
-        .await
         .expect("add typed middleware");
 
-    let _ping = bus
-        .subscribe::<Ping, _, _>(Counter(Arc::clone(&ping_count)))
-        .await
-        .expect("subscribe ping");
-    let _pong = bus
-        .subscribe::<Pong, _, _>(PongCounter(Arc::clone(&pong_count)))
-        .await
-        .expect("subscribe pong");
+    let _ping = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&ping_count))).expect("subscribe ping");
+    let _pong = bus.subscribe::<Pong, _, _>(PongCounter(Arc::clone(&pong_count))).expect("subscribe pong");
 
     bus.publish(Ping).await.expect("publish ping");
     bus.publish(Pong).await.expect("publish pong");
@@ -342,18 +353,17 @@ async fn typed_middleware_runs_for_matching_event_only() {
 
 #[tokio::test]
 async fn typed_sync_middleware_rejects_before_handlers() {
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let count = Arc::new(AtomicUsize::new(0));
 
     let _typed = bus
         .add_typed_sync_middleware::<Ping, _>(TypedSyncReject("typed sync reject"))
-        .await
         .expect("add typed middleware");
 
-    let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).await.expect("subscribe");
+    let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).expect("subscribe");
 
     let err = bus.publish(Ping).await.unwrap_err();
-    assert!(matches!(err, EventBusError::MiddlewareRejected(ref r) if r == "typed sync reject"));
+    assert!(matches!(err, EventBusError::MiddlewareRejected { reason: ref r, .. } if r == "typed sync reject"));
 
     bus.shutdown().await.expect("shutdown");
     assert_eq!(count.load(Ordering::SeqCst), 0, "handler should not fire after typed sync rejection");
@@ -361,18 +371,17 @@ async fn typed_sync_middleware_rejects_before_handlers() {
 
 #[tokio::test]
 async fn typed_async_middleware_rejects_before_handlers() {
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let count = Arc::new(AtomicUsize::new(0));
 
     let _typed = bus
         .add_typed_middleware::<Ping, _>(TypedAsyncReject("typed async reject"))
-        .await
         .expect("add typed middleware");
 
-    let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).await.expect("subscribe");
+    let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).expect("subscribe");
 
     let err = bus.publish(Ping).await.unwrap_err();
-    assert!(matches!(err, EventBusError::MiddlewareRejected(ref r) if r == "typed async reject"));
+    assert!(matches!(err, EventBusError::MiddlewareRejected { reason: ref r, .. } if r == "typed async reject"));
 
     bus.shutdown().await.expect("shutdown");
     assert_eq!(count.load(Ordering::SeqCst), 0, "handler should not fire after typed async rejection");
@@ -380,7 +389,7 @@ async fn typed_async_middleware_rejects_before_handlers() {
 
 #[tokio::test]
 async fn typed_middleware_runs_after_global_middleware_in_order() {
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let log = Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
 
     let _global_sync = bus
@@ -388,7 +397,6 @@ async fn typed_middleware_runs_after_global_middleware_in_order() {
             id: "global-sync",
             log: Arc::clone(&log),
         })
-        .await
         .expect("add global sync middleware");
 
     let _global_async = bus
@@ -396,7 +404,6 @@ async fn typed_middleware_runs_after_global_middleware_in_order() {
             id: "global-async",
             log: Arc::clone(&log),
         })
-        .await
         .expect("add global async middleware");
 
     let _typed_sync = bus
@@ -404,7 +411,6 @@ async fn typed_middleware_runs_after_global_middleware_in_order() {
             id: "typed-sync",
             log: Arc::clone(&log),
         })
-        .await
         .expect("add typed sync middleware");
 
     let _typed_async = bus
@@ -412,16 +418,14 @@ async fn typed_middleware_runs_after_global_middleware_in_order() {
             id: "typed-async",
             log: Arc::clone(&log),
         })
-        .await
         .expect("add typed async middleware");
 
     let handler_log = Arc::clone(&log);
     let _sub = bus
-        .subscribe::<Ping, _, _>(move |_event: &Ping| {
+        .subscribe::<Ping, _, _>(move |_event: &Ping, _bus: &EventBus| {
             handler_log.lock().unwrap().push("handler");
             Ok(())
         })
-        .await
         .expect("subscribe handler");
 
     bus.publish(Ping).await.expect("publish");
@@ -433,7 +437,7 @@ async fn typed_middleware_runs_after_global_middleware_in_order() {
 
 #[tokio::test]
 async fn typed_middleware_ordering_fifo() {
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let log = Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
 
     let _typed_a = bus
@@ -441,7 +445,6 @@ async fn typed_middleware_ordering_fifo() {
             id: "typed-a",
             log: Arc::clone(&log),
         })
-        .await
         .expect("add typed middleware a");
 
     let _typed_b = bus
@@ -449,16 +452,14 @@ async fn typed_middleware_ordering_fifo() {
             id: "typed-b",
             log: Arc::clone(&log),
         })
-        .await
         .expect("add typed middleware b");
 
     let handler_log = Arc::clone(&log);
     let _sub = bus
-        .subscribe::<Ping, _, _>(move |_event: &Ping| {
+        .subscribe::<Ping, _, _>(move |_event: &Ping, _bus: &EventBus| {
             handler_log.lock().unwrap().push("handler");
             Ok(())
         })
-        .await
         .expect("subscribe handler");
 
     bus.publish(Ping).await.expect("publish");
@@ -470,20 +471,19 @@ async fn typed_middleware_ordering_fifo() {
 
 #[tokio::test]
 async fn typed_middleware_removal() {
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let count = Arc::new(AtomicUsize::new(0));
 
     let typed_sub = bus
         .add_typed_sync_middleware::<Ping, _>(TypedSyncReject("typed blocked"))
-        .await
         .expect("add typed middleware");
 
-    let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).await.expect("subscribe");
+    let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).expect("subscribe");
 
     let err = bus.publish(Ping).await.unwrap_err();
-    assert!(matches!(err, EventBusError::MiddlewareRejected(ref r) if r == "typed blocked"));
+    assert!(matches!(err, EventBusError::MiddlewareRejected { reason: ref r, .. } if r == "typed blocked"));
 
-    let removed = typed_sub.unsubscribe().await.expect("unsubscribe typed middleware");
+    let removed = typed_sub.unsubscribe().expect("unsubscribe typed middleware");
     assert!(removed, "typed middleware should be removed");
 
     bus.publish(Ping).await.expect("publish after typed middleware removal");
@@ -494,7 +494,7 @@ async fn typed_middleware_removal() {
 
 #[tokio::test]
 async fn sync_only_fast_path_preserves_pipeline_and_dead_letter() {
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let log = Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
     let dead_letters = Arc::new(AtomicUsize::new(0));
 
@@ -502,7 +502,6 @@ async fn sync_only_fast_path_preserves_pipeline_and_dead_letter() {
         .subscribe_dead_letters(DeadLetterCounter {
             count: Arc::clone(&dead_letters),
         })
-        .await
         .expect("subscribe dead letters");
 
     let _global_sync = bus
@@ -510,7 +509,6 @@ async fn sync_only_fast_path_preserves_pipeline_and_dead_letter() {
             id: "global-sync",
             log: Arc::clone(&log),
         })
-        .await
         .expect("add global sync middleware");
 
     let _typed_sync = bus
@@ -518,25 +516,277 @@ async fn sync_only_fast_path_preserves_pipeline_and_dead_letter() {
             id: "typed-sync",
             log: Arc::clone(&log),
         })
-        .await
         .expect("add typed sync middleware");
 
     let handler_log = Arc::clone(&log);
     let _sub = bus
-        .subscribe::<Ping, _, _>(move |_event: &Ping| {
+        .subscribe::<Ping, _, _>(move |_event: &Ping, _bus: &EventBus| {
             handler_log.lock().unwrap().push("handler");
             Ok(())
         })
-        .await
         .expect("subscribe sync handler");
 
-    let _failing = bus.subscribe::<Ping, _, _>(AlwaysFailPing).await.expect("subscribe failing handler");
+    let _failing = bus.subscribe::<Ping, _, _>(AlwaysFailPing).expect("subscribe failing handler");
+
+    let err = bus.publish(Ping).await.expect_err("sync failure propagates");
+    assert!(matches!(err, EventBusError::HandlerFailed { .. }), "got {err:?}");
+    bus.shutdown().await.expect("shutdown");
+
+    let entries = log.lock().unwrap().clone();
+    assert_eq!(entries, ["global-sync", "typed-sync", "handler"]);
+    assert_eq!(dead_letters.load(Ordering::SeqCst), 0, "sync failures do not produce dead letters");
+}
+
+#[tokio::test]
+async fn dead_letter_delivery_skips_global_middleware() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let log = Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
+    let dead_letters = Arc::new(AtomicUsize::new(0));
+
+    let _dl = bus
+        .subscribe_dead_letters(DeadLetterCounter {
+            count: Arc::clone(&dead_letters),
+        })
+        .expect("subscribe dead letters");
+
+    let _mw = bus
+        .add_sync_middleware(OrderTracker {
+            id: "global-sync",
+            log: Arc::clone(&log),
+        })
+        .expect("add global middleware");
+
+    let _failing = bus.subscribe::<Ping, _, _>(AlwaysFailPingAsync).expect("subscribe failing handler");
 
     bus.publish(Ping).await.expect("publish");
     bus.shutdown().await.expect("shutdown");
 
     let entries = log.lock().unwrap().clone();
-    assert_eq!(&entries[..3], ["global-sync", "typed-sync", "handler"]);
-    assert_eq!(entries.iter().filter(|entry| **entry == "global-sync").count(), 2);
+    assert_eq!(entries, vec!["global-sync"], "only the Ping publish passes global middleware");
     assert_eq!(dead_letters.load(Ordering::SeqCst), 1);
+}
+
+struct RejectDeadLetter;
+
+impl TypedSyncMiddleware<jaeb::DeadLetter> for RejectDeadLetter {
+    fn process(&self, _event_name: &'static str, _event: &jaeb::DeadLetter) -> MiddlewareDecision {
+        MiddlewareDecision::Reject("no dead letters".into())
+    }
+}
+
+#[tokio::test]
+async fn global_middleware_cannot_reject_dead_letter_delivery() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let dead_letters = Arc::new(AtomicUsize::new(0));
+
+    let _dl = bus
+        .subscribe_dead_letters(DeadLetterCounter {
+            count: Arc::clone(&dead_letters),
+        })
+        .expect("subscribe dead letters");
+
+    let _mw = bus
+        .add_sync_middleware(NamedReject(std::any::type_name::<jaeb::DeadLetter>(), "no dead letters"))
+        .expect("add global middleware");
+
+    let _failing = bus.subscribe::<Ping, _, _>(AlwaysFailPingAsync).expect("subscribe failing handler");
+
+    bus.publish(Ping).await.expect("publish");
+    bus.shutdown().await.expect("shutdown");
+
+    assert_eq!(dead_letters.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn typed_middleware_can_reject_dead_letter_delivery() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let dead_letters = Arc::new(AtomicUsize::new(0));
+
+    let _dl = bus
+        .subscribe_dead_letters(DeadLetterCounter {
+            count: Arc::clone(&dead_letters),
+        })
+        .expect("subscribe dead letters");
+
+    let _mw = bus
+        .add_typed_sync_middleware::<jaeb::DeadLetter, _>(RejectDeadLetter)
+        .expect("add typed middleware");
+
+    let _failing = bus.subscribe::<Ping, _, _>(AlwaysFailPingAsync).expect("subscribe failing handler");
+
+    bus.publish(Ping).await.expect("publish");
+    bus.shutdown().await.expect("shutdown");
+
+    assert_eq!(dead_letters.load(Ordering::SeqCst), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Closure middleware
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sync_closure_middleware_accepts_and_rejects() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let count = Arc::new(AtomicUsize::new(0));
+    let _ = bus.subscribe(Counter(Arc::clone(&count))).expect("subscribe");
+    let _ = bus
+        .add_sync_middleware(|event_name: &'static str, _event: &(dyn Any + Send + Sync)| {
+            if event_name.ends_with("Pong") {
+                MiddlewareDecision::Reject("no pongs".into())
+            } else {
+                MiddlewareDecision::Continue
+            }
+        })
+        .expect("add closure middleware");
+
+    bus.publish(Ping).await.expect("ping passes");
+    let err = bus.publish(Pong).await.expect_err("pong rejected");
+    assert!(
+        matches!(err, EventBusError::MiddlewareRejected { reason: ref r, .. } if r == "no pongs"),
+        "got {err:?}"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    bus.shutdown().await.expect("shutdown");
+}
+
+#[derive(Clone)]
+struct Amount(u64);
+
+#[tokio::test]
+async fn typed_sync_closure_middleware_accepts_and_rejects() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&seen);
+    let _ = bus
+        .subscribe(move |_: &Amount, _: &EventBus| -> HandlerResult {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .expect("subscribe");
+    let _ = bus
+        .add_typed_sync_middleware::<Amount, _>(|_: &'static str, amount: &Amount| {
+            if amount.0 > 0 {
+                MiddlewareDecision::Continue
+            } else {
+                MiddlewareDecision::Reject("zero amount".into())
+            }
+        })
+        .expect("add typed closure middleware");
+
+    bus.publish(Amount(5)).await.expect("non-zero passes");
+    let err = bus.publish(Amount(0)).await.expect_err("zero rejected");
+    assert!(
+        matches!(err, EventBusError::MiddlewareRejected { reason: ref r, .. } if r == "zero amount"),
+        "got {err:?}"
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    bus.shutdown().await.expect("shutdown");
+}
+
+// ---------------------------------------------------------------------------
+// Builder-registered middleware
+// ---------------------------------------------------------------------------
+
+/// Registers `Counter` for `Ping`; records how many middlewares were installed at registration time.
+struct CountingDescriptor {
+    count: Arc<AtomicUsize>,
+    middlewares_at_register: Arc<std::sync::Mutex<Option<(usize, usize)>>>,
+}
+
+impl jaeb::HandlerDescriptor for CountingDescriptor {
+    fn register(&self, bus: &EventBus, _deps: &jaeb::Deps) -> Result<jaeb::Subscription, EventBusError> {
+        let stats = bus.stats();
+        let typed = stats.typed_middlewares.values().sum();
+        *self.middlewares_at_register.lock().unwrap() = Some((stats.global_middlewares, typed));
+        bus.subscribe(Counter(Arc::clone(&self.count)))
+    }
+}
+
+#[tokio::test]
+async fn builder_middleware_is_installed_before_handlers() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let at_register = Arc::new(std::sync::Mutex::new(None));
+    let bus = EventBus::builder()
+        .handler(CountingDescriptor {
+            count: Arc::clone(&count),
+            middlewares_at_register: Arc::clone(&at_register),
+        })
+        .sync_middleware(NamedReject(std::any::type_name::<Pong>(), "no pongs"))
+        .typed_sync_middleware::<Ping, _>(|_: &'static str, _: &Ping| MiddlewareDecision::Continue)
+        .build()
+        .expect("build");
+
+    assert_eq!(
+        *at_register.lock().unwrap(),
+        Some((1, 1)),
+        "builder middleware must be installed before handlers register, even when added after them"
+    );
+    bus.publish(Ping).await.expect("ping passes");
+    let err = bus.publish(Pong).await.expect_err("builder middleware rejects pong");
+    assert!(
+        matches!(err, EventBusError::MiddlewareRejected { reason: ref r, .. } if r == "no pongs"),
+        "got {err:?}"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    bus.shutdown().await.expect("shutdown");
+}
+
+struct TypedAsyncOrder {
+    id: &'static str,
+    log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl TypedMiddleware<Ping> for TypedAsyncOrder {
+    async fn process(&self, _name: &'static str, _event: &Ping) -> MiddlewareDecision {
+        self.log.lock().unwrap().push(self.id);
+        MiddlewareDecision::Continue
+    }
+}
+
+#[tokio::test]
+async fn builder_middleware_runs_in_registration_order_before_later_bus_middleware() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let bus = EventBus::builder()
+        .middleware(AsyncOrderTracker {
+            id: "async",
+            log: Arc::clone(&log),
+        })
+        .sync_middleware(OrderTracker {
+            id: "sync",
+            log: Arc::clone(&log),
+        })
+        .typed_middleware::<Ping, _>(TypedAsyncOrder {
+            id: "typed-async",
+            log: Arc::clone(&log),
+        })
+        .build()
+        .expect("build");
+    let _ = bus
+        .add_sync_middleware(OrderTracker {
+            id: "later",
+            log: Arc::clone(&log),
+        })
+        .expect("add later middleware");
+
+    bus.publish(Ping).await.expect("publish");
+    // Global middleware runs before typed middleware; within each group, registration order.
+    assert_eq!(*log.lock().unwrap(), ["async", "sync", "later", "typed-async"]);
+    bus.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn rejection_names_the_event() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let _ = bus
+        .add_sync_middleware(|_: &'static str, _: &(dyn std::any::Any + Send + Sync)| MiddlewareDecision::Reject("closed".into()))
+        .expect("add middleware");
+
+    let err = bus.publish(Ping).await.expect_err("rejected");
+    let EventBusError::MiddlewareRejected { event_name, ref reason, .. } = err else {
+        panic!("expected MiddlewareRejected, got {err:?}");
+    };
+    assert_eq!(event_name, std::any::type_name::<Ping>());
+    assert_eq!(reason, "closed");
+    assert_eq!(err.to_string(), format!("middleware rejected {event_name}: closed"));
+    bus.shutdown().await.expect("shutdown");
 }

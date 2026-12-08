@@ -11,6 +11,7 @@ struct MyStruct;
 impl MyStruct {
     #[event_listener]
     async fn on_event(self, event: &MyEvent) -> HandlerResult {
+        let _ = event;
         Ok(())
     }
 }

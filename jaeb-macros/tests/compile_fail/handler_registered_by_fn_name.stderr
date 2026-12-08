@@ -1,0 +1,22 @@
+error[E0277]: `for<'a> fn(&'a E) -> Result<(), Box<(dyn std::error::Error + Send + Sync + 'static)>> {on_e}` is not a handler descriptor
+  --> tests/compile_fail/handler_registered_by_fn_name.rs:11:41
+   |
+11 |     let _ = EventBus::builder().handler(on_e).build();
+   |                                 ------- ^^^^ unsatisfied trait bound
+   |                                 |
+   |                                 required by a bound introduced by this call
+   |
+   = help: the trait `HandlerDescriptor` is not implemented for fn item `for<'a> fn(&'a E) -> Result<(), Box<(dyn std::error::Error + Send + Sync + 'static)>> {on_e}`
+   = note: for a `#[handler] fn on_order`, register the generated struct: `.handler(OnOrderHandler)`
+   = note: a `#[dead_letter_handler]` struct is registered with `.dead_letter(..)`, not `.handler(..)`
+help: the trait `HandlerDescriptor` is implemented for `OnEHandler`
+  --> tests/compile_fail/handler_registered_by_fn_name.rs:5:1
+   |
+ 5 | #[handler]
+   | ^^^^^^^^^^
+note: required by a bound in `EventBusBuilder::handler`
+  --> $WORKSPACE/src/bus/builder.rs
+   |
+   |     pub fn handler(mut self, handler: impl HandlerDescriptor) -> Self {
+   |                                            ^^^^^^^^^^^^^^^^^ required by this bound in `EventBusBuilder::handler`
+   = note: this error originates in the attribute macro `handler` (in Nightly builds, run with -Z macro-backtrace for more info)

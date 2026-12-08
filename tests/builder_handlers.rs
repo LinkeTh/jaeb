@@ -1,4 +1,3 @@
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -25,23 +24,16 @@ struct NoDepsHandler {
 }
 
 impl EventHandler<TestEvent> for NoDepsHandler {
-    async fn handle(&self, _event: &TestEvent) -> HandlerResult {
+    async fn handle(&self, _event: &TestEvent, _bus: &EventBus) -> HandlerResult {
         self.fired.store(true, Ordering::SeqCst);
         Ok(())
     }
 }
 
 impl HandlerDescriptor for NoDepsHandler {
-    fn register<'a>(
-        &'a self,
-        bus: &'a EventBus,
-        _deps: &'a Deps,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<Subscription, EventBusError>> + Send + 'a>> {
-        Box::pin(async move {
-            bus.subscribe::<TestEvent, _, _>(NoDepsHandler {
-                fired: Arc::clone(&self.fired),
-            })
-            .await
+    fn register(&self, bus: &EventBus, _deps: &Deps) -> Result<Subscription, EventBusError> {
+        bus.subscribe::<TestEvent, _, _>(NoDepsHandler {
+            fired: Arc::clone(&self.fired),
         })
     }
 }
@@ -51,7 +43,7 @@ impl HandlerDescriptor for NoDepsHandler {
 struct WithDepHandler;
 
 impl EventHandler<TestEvent> for WithDepHandler {
-    async fn handle(&self, _event: &TestEvent) -> HandlerResult {
+    async fn handle(&self, _event: &TestEvent, _bus: &EventBus) -> HandlerResult {
         Ok(())
     }
 }
@@ -61,20 +53,14 @@ struct WithDepDescriptor {
 }
 
 impl HandlerDescriptor for WithDepDescriptor {
-    fn register<'a>(
-        &'a self,
-        bus: &'a EventBus,
-        deps: &'a Deps,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<Subscription, EventBusError>> + Send + 'a>> {
+    fn register(&self, bus: &EventBus, deps: &Deps) -> Result<Subscription, EventBusError> {
         let counter = deps.get::<Counter>().map(|c| Arc::clone(&c.0));
         let seen = Arc::clone(&self.seen);
-        Box::pin(async move {
-            // Record that we found (or didn't find) the dep at build time.
-            if let Some(c) = counter {
-                seen.store(c.load(Ordering::SeqCst), Ordering::SeqCst);
-            }
-            bus.subscribe::<TestEvent, _, _>(WithDepHandler).await
-        })
+        // Record that we found (or didn't find) the dep at build time.
+        if let Some(c) = counter {
+            seen.store(c.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        bus.subscribe::<TestEvent, _, _>(WithDepHandler)
     }
 }
 
@@ -83,17 +69,11 @@ impl HandlerDescriptor for WithDepDescriptor {
 struct RequiredDepDescriptor;
 
 impl HandlerDescriptor for RequiredDepDescriptor {
-    fn register<'a>(
-        &'a self,
-        _bus: &'a EventBus,
-        deps: &'a Deps,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<Subscription, EventBusError>> + Send + 'a>> {
+    fn register(&self, _bus: &EventBus, deps: &Deps) -> Result<Subscription, EventBusError> {
         // Try to get a dep that is never inserted in relevant tests.
         struct Missing;
-        Box::pin(async move {
-            let _dep = deps.get_required::<Missing>()?;
-            unreachable!()
-        })
+        let _dep = deps.get_required::<Missing>()?;
+        unreachable!()
     }
 }
 
@@ -104,23 +84,16 @@ struct LogDeadLetters {
 }
 
 impl SyncEventHandler<DeadLetter> for LogDeadLetters {
-    fn handle(&self, _dl: &DeadLetter) -> HandlerResult {
+    fn handle(&self, _dl: &DeadLetter, _bus: &EventBus) -> HandlerResult {
         self.count.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
 
 impl DeadLetterDescriptor for LogDeadLetters {
-    fn register_dead_letter<'a>(
-        &'a self,
-        bus: &'a EventBus,
-        _deps: &'a Deps,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<Subscription, EventBusError>> + Send + 'a>> {
-        Box::pin(async move {
-            bus.subscribe_dead_letters(LogDeadLetters {
-                count: Arc::clone(&self.count),
-            })
-            .await
+    fn register_dead_letter(&self, bus: &EventBus, _deps: &Deps) -> Result<Subscription, EventBusError> {
+        bus.subscribe_dead_letters(LogDeadLetters {
+            count: Arc::clone(&self.count),
         })
     }
 }
@@ -130,7 +103,7 @@ impl DeadLetterDescriptor for LogDeadLetters {
 /// A builder with no handlers builds successfully and the bus works.
 #[tokio::test]
 async fn build_with_no_handlers_succeeds() {
-    let bus = EventBus::builder().build().await.expect("build should succeed");
+    let bus = EventBus::builder().build().expect("build should succeed");
     // Basic sanity: publish an event with no subscribers is fine.
     bus.publish(TestEvent { value: 1 }).await.expect("publish");
 }
@@ -141,15 +114,12 @@ async fn handler_registered_via_builder_receives_event() {
     let fired = Arc::new(AtomicBool::new(false));
 
     let bus = EventBus::builder()
-        .buffer_size(16)
         .handler(NoDepsHandler { fired: Arc::clone(&fired) })
         .build()
-        .await
         .expect("build should succeed");
 
     bus.publish(TestEvent { value: 1 }).await.expect("publish");
-    // Give the async handler time to run.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    bus.shutdown().await.expect("shutdown");
 
     assert!(fired.load(Ordering::SeqCst), "handler should have fired");
 }
@@ -164,7 +134,6 @@ async fn handler_descriptor_can_read_deps() {
         .handler(WithDepDescriptor { seen: Arc::clone(&seen) })
         .deps(Deps::new().insert(Counter(Arc::clone(&counter))))
         .build()
-        .await
         .expect("build should succeed");
 
     assert_eq!(seen.load(Ordering::SeqCst), 42, "descriptor should have read the dep value at build time");
@@ -173,10 +142,10 @@ async fn handler_descriptor_can_read_deps() {
 /// Missing required dep causes `build()` to return `MissingDependency`.
 #[tokio::test]
 async fn build_returns_missing_dependency_error() {
-    let result = EventBus::builder().handler(RequiredDepDescriptor).build().await;
+    let result = EventBus::builder().handler(RequiredDepDescriptor).build();
 
     match result {
-        Err(EventBusError::MissingDependency(name)) => {
+        Err(EventBusError::MissingDependency { type_name: name, .. }) => {
             assert!(name.contains("Missing"), "expected type name in error, got: {name}");
         }
         other => panic!("expected MissingDependency error, got: {other:?}"),
@@ -193,11 +162,10 @@ async fn multiple_handlers_all_registered() {
         .handler(NoDepsHandler { fired: Arc::clone(&fired_a) })
         .handler(NoDepsHandler { fired: Arc::clone(&fired_b) })
         .build()
-        .await
         .expect("build should succeed");
 
     bus.publish(TestEvent { value: 0 }).await.expect("publish");
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    bus.shutdown().await.expect("shutdown");
 
     assert!(fired_a.load(Ordering::SeqCst), "handler A should have fired");
     assert!(fired_b.load(Ordering::SeqCst), "handler B should have fired");
@@ -207,12 +175,12 @@ async fn multiple_handlers_all_registered() {
 /// terminal handler failure.
 #[tokio::test]
 async fn dead_letter_handler_registered_via_builder() {
-    use jaeb::{HandlerError, SubscriptionPolicy};
+    use jaeb::HandlerError;
 
     struct AlwaysFails;
 
     impl EventHandler<TestEvent> for AlwaysFails {
-        async fn handle(&self, _event: &TestEvent) -> HandlerResult {
+        async fn handle(&self, _event: &TestEvent, _bus: &EventBus) -> HandlerResult {
             Err(HandlerError::from("always fails"))
         }
     }
@@ -220,15 +188,11 @@ async fn dead_letter_handler_registered_via_builder() {
     struct AlwaysFailsDescriptor;
 
     impl HandlerDescriptor for AlwaysFailsDescriptor {
-        fn register<'a>(
-            &'a self,
-            bus: &'a EventBus,
-            _deps: &'a Deps,
-        ) -> Pin<Box<dyn std::future::Future<Output = Result<Subscription, EventBusError>> + Send + 'a>> {
-            Box::pin(async move {
-                bus.subscribe_with_policy::<TestEvent, _, _>(AlwaysFails, SubscriptionPolicy::default().with_max_retries(0).with_dead_letter(true))
-                    .await
-            })
+        fn register(&self, bus: &EventBus, _deps: &Deps) -> Result<Subscription, EventBusError> {
+            bus.subscribe_with_policy::<TestEvent, _, _>(
+                AlwaysFails,
+                jaeb::SubscriptionPolicy::default().with_max_retries(0).with_dead_letter(true),
+            )
         }
     }
 
@@ -240,13 +204,12 @@ async fn dead_letter_handler_registered_via_builder() {
             count: Arc::clone(&dl_count),
         })
         .build()
-        .await
         .expect("build should succeed");
 
     bus.publish(TestEvent { value: 99 }).await.expect("publish");
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    bus.shutdown().await.expect("shutdown");
 
-    assert!(dl_count.load(Ordering::SeqCst) > 0, "dead-letter handler should have been invoked");
+    assert_eq!(dl_count.load(Ordering::SeqCst), 1, "dead-letter handler should have been invoked once");
 }
 
 /// Compile-time enforcement: `.handler()` rejects `DeadLetterDescriptor`-only types
@@ -264,6 +227,5 @@ async fn builder_api_compiles_with_correct_types() {
             count: Arc::new(AtomicUsize::new(0)),
         })
         .build()
-        .await
         .expect("build should succeed");
 }

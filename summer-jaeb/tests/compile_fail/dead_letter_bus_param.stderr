@@ -1,0 +1,5 @@
+error: DeadLetter listeners cannot declare a `bus: &EventBus` parameter
+ --> tests/compile_fail/dead_letter_bus_param.rs:7:1
+  |
+7 | fn on_dead_letter(event: &DeadLetter, bus: &EventBus) -> HandlerResult {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

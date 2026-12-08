@@ -14,8 +14,11 @@ use crate::error::EventBusError;
 ///
 /// # Type uniqueness
 ///
-/// Each type `T` can appear **at most once** in a `Deps` instance. If you need
-/// multiple values of the same underlying type, wrap them in distinct newtypes:
+/// Each type `T` can appear **at most once** in a `Deps` instance: inserting a
+/// second value of the same type makes [`build`](crate::EventBusBuilder::build) fail
+/// with [`ConfigError::DuplicateDependency`](crate::ConfigError::DuplicateDependency).
+/// `T` and `Arc<T>` are different types. If you need multiple values of the same
+/// underlying type, wrap them in distinct newtypes:
 ///
 /// ```rust
 /// use jaeb::Deps;
@@ -43,7 +46,9 @@ use crate::error::EventBusError;
 /// ```
 #[derive(Default)]
 pub struct Deps {
-    map: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    map: HashMap<TypeId, (&'static str, Box<dyn Any + Send + Sync>)>,
+    /// First type inserted twice; reported by `EventBusBuilder::build`.
+    duplicate: Option<&'static str>,
 }
 
 impl Deps {
@@ -52,8 +57,11 @@ impl Deps {
         Self::default()
     }
 
-    /// Insert a value of type `T`, replacing any previously inserted value of
-    /// the same type. Returns `self` for chaining.
+    /// Insert a value of type `T`. Returns `self` for chaining.
+    ///
+    /// Inserting a second value of the same type keeps the last one but is a
+    /// wiring error: [`EventBusBuilder::build`](crate::EventBusBuilder::build) then fails with
+    /// [`ConfigError::DuplicateDependency`](crate::ConfigError::DuplicateDependency).
     ///
     /// # Examples
     ///
@@ -65,14 +73,16 @@ impl Deps {
     /// let deps = Deps::new().insert(Config { timeout_secs: 30 });
     /// ```
     pub fn insert<T: Send + Sync + 'static>(mut self, val: T) -> Self {
-        self.map.insert(TypeId::of::<T>(), Box::new(val));
+        if self.map.insert(TypeId::of::<T>(), (type_name::<T>(), Box::new(val))).is_some() {
+            self.duplicate.get_or_insert(type_name::<T>());
+        }
         self
     }
 
     /// Return a reference to the value of type `T`, or `None` if it was not
     /// inserted.
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.map.get(&TypeId::of::<T>()).and_then(|v| v.downcast_ref::<T>())
+        self.map.get(&TypeId::of::<T>()).and_then(|(_, v)| v.downcast_ref::<T>())
     }
 
     /// Return a reference to the value of type `T`.
@@ -83,8 +93,24 @@ impl Deps {
     /// has been registered. The error message includes the type name for
     /// diagnostics.
     pub fn get_required<T: Send + Sync + 'static>(&self) -> Result<&T, EventBusError> {
-        self.get::<T>()
-            .ok_or_else(|| EventBusError::MissingDependency(type_name::<T>().to_owned()))
+        self.get::<T>().ok_or_else(|| EventBusError::MissingDependency {
+            type_name: type_name::<T>().to_owned(),
+        })
+    }
+}
+
+impl Deps {
+    pub(crate) fn duplicate(&self) -> Option<&'static str> {
+        self.duplicate
+    }
+
+    pub(crate) fn merge(&mut self, other: Deps) {
+        self.duplicate = self.duplicate.or(other.duplicate);
+        for (id, val) in other.map {
+            if let Some((name, _)) = self.map.insert(id, val) {
+                self.duplicate.get_or_insert(name);
+            }
+        }
     }
 }
 
@@ -155,7 +181,7 @@ mod tests {
         struct Baz;
         let deps = Deps::new();
         match deps.get_required::<Baz>() {
-            Err(EventBusError::MissingDependency(name)) => {
+            Err(EventBusError::MissingDependency { type_name: name, .. }) => {
                 assert!(name.contains("Baz"), "expected type name in error, got: {name}");
             }
             other => panic!("expected MissingDependency, got {other:?}"),

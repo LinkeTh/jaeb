@@ -1,0 +1,5 @@
+error: cannot derive a handler struct name from `_1st` (it would be `1stHandler`); rename the function to start with a letter
+ --> tests/compile_fail/handler_name_starts_with_digit.rs:9:4
+  |
+9 | fn _1st(event: &MyEvent) -> HandlerResult {
+  |    ^^^^

@@ -1,0 +1,5 @@
+error: #[dead_letter_handler] function must have one parameter: `event: &DeadLetter`
+ --> tests/compile_fail/dead_letter_missing_event_param.rs:6:1
+  |
+6 | fn on_dead_letter() -> HandlerResult {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

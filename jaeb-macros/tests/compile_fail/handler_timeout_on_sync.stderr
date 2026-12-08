@@ -1,0 +1,5 @@
+error: `timeout_ms` has no effect on sync handlers: they run inline and cannot be cancelled; remove `timeout_ms` (or make the handler async)
+ --> tests/compile_fail/handler_timeout_on_sync.rs:8:11
+  |
+8 | #[handler(timeout_ms = 100)]
+  |           ^^^^^^^^^^

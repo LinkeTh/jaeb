@@ -4,57 +4,57 @@ mod subscribe;
 
 pub use builder::EventBusBuilder;
 
-use std::any::TypeId;
-use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
-use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
-use tokio::task::JoinHandle;
-#[cfg(feature = "trace")]
-use tracing::warn;
-
 use crate::error::EventBusError;
-use crate::registry::{AsyncTaskTracker, ControlNotification, DispatchContext, MutableRegistry, RegistrySnapshot, dead_letter_from_failure};
-use crate::types::{BusConfig, BusStats, DeadLetter, SubscriptionId, SubscriptionPolicy};
+use crate::registry::dispatch::{IN_ASYNC_HANDLER, IN_DISPATCH};
+use crate::registry::{AsyncTaskTracker, MutableRegistry, RegistrySnapshot};
+use crate::types::{BusConfig, BusStats, SubscriptionId, SubscriptionPolicy};
+use arc_swap::ArcSwap;
+use tokio::sync::{Notify, Semaphore};
+
+const DISPATCH_CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
+const DISPATCH_COUNT_MASK: usize = DISPATCH_CLOSED_BIT - 1;
 
 pub(super) struct Inner {
     pub(super) snapshot: ArcSwap<RegistrySnapshot>,
     pub(super) registry: Mutex<MutableRegistry>,
-    pub(super) default_subscription_policy: SubscriptionPolicy,
+    pub(super) default_policy: SubscriptionPolicy,
     pub(super) tracker: Arc<AsyncTaskTracker>,
-    pub(super) publish_permits: Arc<Semaphore>,
+    pub(super) async_limit: Option<Arc<Semaphore>>,
     pub(super) shutdown_timeout: Option<Duration>,
     pub(super) handler_timeout: Option<Duration>,
-    pub(super) buffer_size: usize,
-    pub(super) shutdown_called: AtomicBool,
-    pub(super) next_subscription_id: AtomicU64,
-    pub(super) notify_tx: mpsc::UnboundedSender<ControlNotification>,
-    pub(super) control_handle: StdMutex<Option<JoinHandle<()>>>,
+    pub(super) dispatch_state: AtomicUsize,
+    pub(super) dispatches_drained: Notify,
+    pub(super) next_listener_id: AtomicU64,
+    pub(super) next_middleware_id: AtomicU64,
 }
 
 impl Inner {
-    pub(super) fn full_dispatch_context(&self) -> DispatchContext<'_> {
-        DispatchContext {
-            tracker: &self.tracker,
-            notify_tx: &self.notify_tx,
-            handler_timeout: self.handler_timeout,
-            spawn_async_handlers: true,
-            #[cfg(feature = "trace")]
-            parent_span: tracing::Span::current(),
-        }
+    pub(super) fn is_stopped(&self) -> bool {
+        self.dispatch_state.load(Ordering::Acquire) & DISPATCH_CLOSED_BIT != 0
     }
 
-    pub(super) fn sync_only_dispatch_context(&self) -> DispatchContext<'_> {
-        DispatchContext {
-            tracker: &self.tracker,
-            notify_tx: &self.notify_tx,
-            handler_timeout: self.handler_timeout,
-            spawn_async_handlers: false,
-            #[cfg(feature = "trace")]
-            parent_span: tracing::Span::current(),
+    pub(super) fn dispatches_in_flight(&self) -> usize {
+        self.dispatch_state.load(Ordering::Acquire) & DISPATCH_COUNT_MASK
+    }
+
+    pub(super) fn close_dispatches(&self) -> bool {
+        loop {
+            let state = self.dispatch_state.load(Ordering::Acquire);
+            if state & DISPATCH_CLOSED_BIT != 0 {
+                return false;
+            }
+            let new_state = state | DISPATCH_CLOSED_BIT;
+            if self
+                .dispatch_state
+                .compare_exchange_weak(state, new_state, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
         }
     }
 }
@@ -75,78 +75,186 @@ impl Inner {
 /// # Shutdown
 ///
 /// Call [`shutdown`](Self::shutdown) to gracefully stop the bus. After
-/// shutdown, all publish and subscribe operations return
-/// [`EventBusError::Stopped`].
+/// shutdown, publish and subscribe operations return [`EventBusError::Stopped`],
+/// with two exceptions: while the drain runs, listeners and middleware still handling
+/// an accepted event may publish follow-ups (they are delivered and drained too), and
+/// [`stats`](Self::stats) keeps working so the final state can be inspected.
 #[derive(Clone)]
 pub struct EventBus {
     pub(super) inner: Arc<Inner>,
 }
 
+/// Non-owning bus handle stored inside registered listeners, so the
+/// registry → listener → bus reference cycle cannot keep a dropped bus alive.
+#[derive(Clone)]
+pub(crate) struct WeakEventBus(Weak<Inner>);
+
+impl WeakEventBus {
+    /// The bus for a listener invocation, or an error if every `EventBus` handle was dropped.
+    pub(crate) fn upgrade(&self) -> Result<EventBus, crate::error::HandlerError> {
+        self.0
+            .upgrade()
+            .map(|inner| EventBus { inner })
+            .ok_or_else(|| "event bus was dropped".into())
+    }
+}
+
 impl std::fmt::Debug for EventBus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EventBus")
-            .field("default_subscription_policy", &self.inner.default_subscription_policy)
-            .field("shutdown_called", &self.inner.shutdown_called.load(Ordering::Relaxed))
+            .field("default_policy", &self.inner.default_policy)
+            .field("shutdown_called", &self.inner.is_stopped())
             .finish()
     }
 }
 
 impl EventBus {
+    /// Identity of the shared bus state, stable while any handle or running task keeps it alive.
+    pub(crate) fn id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakEventBus {
+        WeakEventBus(Arc::downgrade(&self.inner))
+    }
+
     /// Return an [`EventBusBuilder`] for constructing a customised bus.
     pub fn builder() -> EventBusBuilder {
         EventBusBuilder::new()
     }
 
     pub(super) fn from_config(config: BusConfig) -> Self {
-        let (notify_tx, notify_rx) = mpsc::unbounded_channel();
-        let tracker = Arc::new(AsyncTaskTracker::new(config.shutdown_timeout.is_some()));
+        let tracker = Arc::new(AsyncTaskTracker::new());
         let inner = Arc::new(Inner {
             snapshot: ArcSwap::from_pointee(RegistrySnapshot::default()),
-            registry: Mutex::new(MutableRegistry::new(config.max_concurrent_async, Arc::clone(&tracker))),
-            default_subscription_policy: config.default_subscription_policy,
+            registry: Mutex::new(MutableRegistry::new()),
+            // A bus-wide name would give every listener the same name.
+            default_policy: SubscriptionPolicy {
+                name: None,
+                ..config.default_policy
+            },
             tracker,
-            publish_permits: Arc::new(Semaphore::new(config.buffer_size)),
+            // Tokio panics above MAX_PERMITS (~2.3e18); that many permits is unlimited anyway.
+            async_limit: config
+                .max_concurrent_async
+                .map(|n| Arc::new(Semaphore::new(n.min(Semaphore::MAX_PERMITS)))),
             shutdown_timeout: config.shutdown_timeout,
             handler_timeout: config.handler_timeout,
-            buffer_size: config.buffer_size,
-            shutdown_called: AtomicBool::new(false),
-            next_subscription_id: AtomicU64::new(1),
-            notify_tx,
-            control_handle: StdMutex::new(None),
+            dispatch_state: AtomicUsize::new(0),
+            dispatches_drained: Notify::new(),
+            next_listener_id: AtomicU64::new(1),
+            next_middleware_id: AtomicU64::new(1),
         });
-
-        let control_handle = tokio::spawn(control_loop(Arc::downgrade(&inner), notify_rx));
-        *inner.control_handle.lock().expect("control_handle lock poisoned") = Some(control_handle);
 
         Self { inner }
     }
 
-    pub(super) fn next_subscription_id(&self) -> SubscriptionId {
-        let id = self
-            .inner
-            .next_subscription_id
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| current.checked_add(1));
-        match id {
-            Ok(id) => SubscriptionId(id),
-            Err(_) => panic!("subscription ID overflow: exceeded u64::MAX subscriptions"),
+    pub(super) fn next_listener_id(&self) -> SubscriptionId {
+        SubscriptionId::listener(self.inner.next_listener_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(super) fn next_middleware_id(&self) -> SubscriptionId {
+        SubscriptionId::middleware(self.inner.next_middleware_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Lock the mutable registry. Never held across an `.await`.
+    ///
+    /// Poisoning is recovered: every registry mutation is completed before the snapshot is refreshed.
+    fn lock_registry(&self) -> MutexGuard<'_, MutableRegistry> {
+        self.inner.registry.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Apply `f` to the registry under its lock and, if it reports a change, publish a fresh snapshot.
+    ///
+    /// Stopped is checked again under the lock so nothing is registered after `shutdown` closed the bus.
+    pub(super) fn mutate(&self, f: impl FnOnce(&mut MutableRegistry) -> bool) -> Result<bool, EventBusError> {
+        if self.inner.is_stopped() {
+            return Err(EventBusError::Stopped);
+        }
+        let mut registry = self.lock_registry();
+        if self.inner.is_stopped() {
+            return Err(EventBusError::Stopped);
+        }
+        let changed = f(&mut registry);
+        if !changed {
+            return Ok(false);
+        }
+        let old = self.inner.snapshot.swap(Arc::new(registry.snapshot()));
+        // Drop the old snapshot after unlocking: it may free a listener whose `SubscriptionGuard` unsubscribes (re-locks).
+        drop(registry);
+        drop(old);
+        Ok(true)
+    }
+
+    /// `true` inside this bus's own work (an async listener task, or the middleware and sync listeners of an
+    /// accepted dispatch).
+    ///
+    /// shortcut: each marker holds one bus id, so a nested dispatch of another bus hides this bus's marker
+    /// (bus A's middleware awaiting `B.publish` whose sync listener publishes to A during A's drain gets
+    /// `Stopped`); keep a stack of ids if cross-bus chains need it.
+    fn in_own_work(&self) -> bool {
+        let own = |id: &usize| *id == self.id();
+        IN_ASYNC_HANDLER.try_with(own).unwrap_or(false) || IN_DISPATCH.try_with(own).unwrap_or(false)
+    }
+
+    /// `true` inside this bus's own work while a shutdown drains without having timed out.
+    ///
+    /// Such publishes are still accepted (as in Spring, in-flight work may publish follow-ups): the caller is
+    /// either a tracked async task or holds an accepted dispatch, so the new work is counted before the drain
+    /// can see zero in flight.
+    fn in_own_work_during_drain(&self) -> bool {
+        self.in_own_work() && !self.inner.tracker.is_rejecting_new_tasks()
+    }
+
+    pub(super) fn begin_dispatch(&self) -> Result<DispatchGuard<'_>, EventBusError> {
+        loop {
+            let state = self.inner.dispatch_state.load(Ordering::Acquire);
+            if state & DISPATCH_CLOSED_BIT != 0 && !self.in_own_work_during_drain() {
+                return Err(EventBusError::Stopped);
+            }
+            if self
+                .inner
+                .dispatch_state
+                .compare_exchange_weak(state, state + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(DispatchGuard { inner: self.inner.as_ref() });
+            }
         }
     }
 
-    pub(super) async fn refresh_snapshot_locked(&self, registry: &MutableRegistry) {
-        self.inner.snapshot.store(Arc::new(registry.snapshot()));
+    /// [`begin_dispatch`](Self::begin_dispatch) for a dispatch that runs in a spawned task.
+    pub(super) fn begin_owned_dispatch(&self) -> Result<OwnedDispatchGuard, EventBusError> {
+        // The count taken here is released by `OwnedDispatchGuard::drop` instead.
+        std::mem::forget(self.begin_dispatch()?);
+        Ok(OwnedDispatchGuard(Arc::clone(&self.inner)))
     }
 
-    pub(crate) fn try_unsubscribe_best_effort(&self, subscription_id: SubscriptionId) -> bool {
-        if self.inner.shutdown_called.load(Ordering::Acquire) {
+    async fn wait_for_dispatches_to_drain(&self, timeout: Option<Duration>) -> bool {
+        if self.inner.dispatches_in_flight() == 0 {
             return false;
         }
-        if let Ok(mut registry) = self.inner.registry.try_lock()
-            && registry.remove_subscription(subscription_id)
-        {
-            self.inner.snapshot.store(Arc::new(registry.snapshot()));
-            return true;
+
+        let wait = async {
+            loop {
+                let notified = self.inner.dispatches_drained.notified();
+                if self.inner.dispatches_in_flight() == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+
+        if let Some(timeout) = timeout {
+            tokio::time::timeout(timeout, wait).await.is_err()
+        } else {
+            wait.await;
+            false
         }
-        false
+    }
+
+    fn remaining_timeout(deadline: Option<tokio::time::Instant>) -> Option<Duration> {
+        deadline.map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
     }
 
     /// Explicitly remove a listener or middleware by its [`SubscriptionId`].
@@ -162,16 +270,8 @@ impl EventBus {
     /// # Errors
     ///
     /// Returns [`EventBusError::Stopped`] if the bus has already been shut down.
-    pub async fn unsubscribe(&self, subscription_id: SubscriptionId) -> Result<bool, EventBusError> {
-        if self.inner.shutdown_called.load(Ordering::Acquire) {
-            return Err(EventBusError::Stopped);
-        }
-        let mut registry = self.inner.registry.lock().await;
-        let removed = registry.remove_subscription(subscription_id);
-        if removed {
-            self.refresh_snapshot_locked(&registry).await;
-        }
-        Ok(removed)
+    pub fn unsubscribe(&self, subscription_id: SubscriptionId) -> Result<bool, EventBusError> {
+        self.mutate(|registry| registry.remove_subscription(subscription_id))
     }
 
     /// Gracefully shut down the bus.
@@ -179,60 +279,129 @@ impl EventBus {
     /// Shutdown proceeds in the following order:
     /// 1. The bus is marked as stopped; subsequent publish/subscribe calls
     ///    return [`EventBusError::Stopped`].
-    /// 2. The internal publish-permit semaphore is closed so no new dispatches
-    ///    can begin.
-    /// 3. In-flight async handler tasks are awaited. If a
-    ///    [`shutdown_timeout`](EventBusBuilder::shutdown_timeout) was configured
-    ///    and the deadline passes, remaining tasks are aborted.
-    /// 4. Any pending failure/dead-letter notifications are flushed before the
-    ///    internal control loop terminates.
+    /// 2. Accepted dispatch tasks finish middleware and spawn any async listener work.
+    /// 3. Tracked async listener tasks are awaited.
+    /// 4. If the [`shutdown_timeout`](EventBusBuilder::shutdown_timeout) (30 s unless
+    ///    configured otherwise) passes, remaining async tasks are
+    ///    aborted mid-run (at their next `.await`, so their side effects may be half done)
+    ///    and shutdown returns [`EventBusError::ShutdownTimeout`].
     ///
-    /// Calling `shutdown` more than once is a no-op (returns `Ok(())`).
+    /// `shutdown` may be called more than once or concurrently: every call
+    /// waits for the same drain (steps 2-4), or returns at once once a drain
+    /// has timed out, and returns the same result, so a
+    /// repeated call returns `Ok(())` (not [`EventBusError::Stopped`]), or
+    /// [`EventBusError::ShutdownTimeout`] if the drain timed out.
+    ///
+    /// While steps 2-3 run, listeners and middleware of this bus that are still handling an accepted
+    /// event (async listener tasks, and the sync listeners and middleware of an accepted `publish` or
+    /// `publish_detached`) may keep publishing follow-up events (as in Spring); those are delivered and
+    /// waited for too. Everyone else gets
+    /// [`EventBusError::Stopped`]. Listeners that keep publishing to each other forever therefore
+    /// keep the drain going until the `shutdown_timeout` (30 s by default) aborts them; with
+    /// [`shutdown_timeout_unbounded`](EventBusBuilder::shutdown_timeout_unbounded) shutdown never finishes.
+    ///
+    /// When called from inside this bus's own work (an async listener, or the middleware and sync
+    /// listeners of an accepted publish), waiting would include the caller's own work and never finish. Instead the bus is
+    /// marked stopped (step 1), steps 2-4 run in a background task, and `shutdown`
+    /// returns `Ok(())` immediately; a timeout there is only logged.
     ///
     /// # Errors
     ///
     /// Returns [`EventBusError::ShutdownTimeout`] if the configured
     /// `shutdown_timeout` elapsed before all async tasks completed.
     pub async fn shutdown(&self) -> Result<(), EventBusError> {
-        if self
-            .inner
-            .shutdown_called
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        let first_close = self.inner.close_dispatches();
+
+        if self.in_own_work() {
+            if first_close {
+                let bus = self.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = bus.drain_after_close().await {
+                        tracing::error!(error = %err, "bus.shutdown.failed");
+                    }
+                });
+            }
             return Ok(());
         }
 
-        self.inner.publish_permits.close();
-
-        let timed_out = self.inner.tracker.shutdown(self.inner.shutdown_timeout).await;
-
-        let (ack_tx, ack_rx) = oneshot::channel();
-        let _ = self.inner.notify_tx.send(ControlNotification::Flush(ack_tx));
-        let _ = ack_rx.await;
-
-        let handle = { self.inner.control_handle.lock().expect("control_handle lock poisoned").take() };
-        if let Some(handle) = handle {
-            handle.abort();
-            let _ = handle.await;
-        }
-
-        if timed_out { Err(EventBusError::ShutdownTimeout) } else { Ok(()) }
+        self.drain_after_close().await
     }
 
-    /// Return `true` if the bus is running and its internal control loop is
-    /// alive.
-    ///
-    /// Returns `false` after [`shutdown`](Self::shutdown) has been called, or
-    /// if the control loop has unexpectedly stopped.
-    pub async fn is_healthy(&self) -> bool {
-        if self.inner.shutdown_called.load(Ordering::Acquire) {
-            return false;
+    async fn drain_after_close(&self) -> Result<(), EventBusError> {
+        // An earlier drain already timed out (only a timeout sets this): don't wait the full timeout again.
+        if self.inner.tracker.is_rejecting_new_tasks() {
+            return Err(EventBusError::ShutdownTimeout);
         }
-        let guard = self.inner.control_handle.lock().expect("control_handle lock poisoned");
-        match guard.as_ref() {
-            Some(handle) => !handle.is_finished(),
-            None => false,
+        let deadline = self
+            .inner
+            .shutdown_timeout
+            .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout)); // overflow = unbounded
+
+        let mut timed_out = self.wait_for_dispatches_to_drain(Self::remaining_timeout(deadline)).await;
+        if timed_out {
+            if let Some(limit) = &self.inner.async_limit {
+                limit.close();
+            }
+            self.inner.tracker.reject_new_tasks();
+            timed_out |= self.inner.tracker.shutdown(Some(Duration::ZERO)).await;
+        } else {
+            timed_out |= self.inner.tracker.shutdown(Self::remaining_timeout(deadline)).await;
+        }
+
+        // Sticky: a call that finds tasks aborted by an earlier or concurrent call's timeout reports it too.
+        if timed_out || self.inner.tracker.is_rejecting_new_tasks() {
+            Err(EventBusError::ShutdownTimeout)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The policy applied to subscriptions that do not pass their own
+    /// (see [`EventBusBuilder::default_subscription_policy`]).
+    ///
+    /// Generated handler code starts from this policy, so attributes only override what they name.
+    pub fn default_policy(&self) -> SubscriptionPolicy {
+        self.inner.default_policy
+    }
+
+    /// Return `true` until [`shutdown`](Self::shutdown) has been called.
+    ///
+    /// This only reports whether the bus still accepts work; it is not a health
+    /// check of the listeners. It performs only an atomic load.
+    pub fn is_running(&self) -> bool {
+        !self.inner.is_stopped()
+    }
+
+    /// Wait until no publish is dispatching and no async listener task is running.
+    ///
+    /// `publish` may return before its async listeners finish; await this to know
+    /// that they (and any follow-up events they published) are done. It returns
+    /// immediately when the bus is already idle, and does not stop new work: a
+    /// publish from another task can make the bus busy again right after it returns.
+    /// Wrap it in [`tokio::time::timeout`] to bound the wait.
+    ///
+    /// Called from inside this bus's own work (an async listener, or a middleware or
+    /// sync listener of a running publish) it returns immediately: the caller itself
+    /// keeps the bus busy, so waiting would never end.
+    ///
+    /// ```
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// let bus = jaeb::EventBus::builder().build().expect("build bus");
+    /// bus.wait_idle().await;
+    /// # }
+    /// ```
+    pub async fn wait_idle(&self) {
+        if self.in_own_work() {
+            return;
+        }
+        loop {
+            self.wait_for_dispatches_to_drain(None).await;
+            self.inner.tracker.wait_idle().await;
+            // An async task may have published a follow-up before it finished.
+            if self.inner.dispatches_in_flight() == 0 {
+                return;
+            }
         }
     }
 
@@ -243,52 +412,40 @@ impl EventBus {
     /// computed under a brief registry lock and reflects the state at the
     /// moment of the call.
     ///
-    /// # Errors
-    ///
-    /// Returns [`EventBusError::Stopped`] if the bus has already been shut down.
-    pub async fn stats(&self) -> Result<BusStats, EventBusError> {
-        if self.inner.shutdown_called.load(Ordering::Acquire) {
-            return Err(EventBusError::Stopped);
-        }
-        let registry = self.inner.registry.lock().await;
-        Ok(registry.stats(
-            self.inner.tracker.in_flight(),
-            self.inner.buffer_size,
-            self.inner.publish_permits.available_permits(),
-            self.inner.shutdown_called.load(Ordering::Acquire),
-        ))
+    /// Unlike the other operations it keeps working after [`shutdown`](Self::shutdown), so the final
+    /// state (e.g. what was still in flight after a [`ShutdownTimeout`](EventBusError::ShutdownTimeout))
+    /// can be inspected.
+    pub fn stats(&self) -> BusStats {
+        self.lock_registry()
+            .stats(self.inner.tracker.in_flight(), self.inner.dispatches_in_flight())
     }
 }
 
-async fn control_loop(inner: std::sync::Weak<Inner>, mut notify_rx: mpsc::UnboundedReceiver<ControlNotification>) {
-    while let Some(notification) = notify_rx.recv().await {
-        let Some(inner) = inner.upgrade() else {
-            break;
-        };
-        match notification {
-            ControlNotification::Failure(failure) => {
-                if let Some(dead_letter) = dead_letter_from_failure(&failure) {
-                    let bus = EventBus { inner };
-                    let dead_letter_type = std::any::type_name::<DeadLetter>();
-                    // Note: the `parent_span` captured by `sync_only_dispatch_context()` is the
-                    // control loop's ambient span, not the original publisher's span. This is
-                    // acceptable because dead-letter dispatch only invokes sync handlers (which
-                    // run inline and do not use the propagated span). If async dead-letter
-                    // handlers are ever supported, the original publisher's span should be
-                    // threaded through `ListenerFailure` for full trace lineage.
-                    let dispatch_ctx = bus.inner.sync_only_dispatch_context();
-                    let snapshot = bus.inner.snapshot.load_full();
-                    let slot = snapshot.by_type.get(&TypeId::of::<DeadLetter>());
-                    let _ = bus
-                        .publish_erased(snapshot.as_ref(), slot, Arc::new(dead_letter), dead_letter_type, &dispatch_ctx)
-                        .await;
-                }
-            }
-            ControlNotification::Flush(ack) => {
-                let _ = ack.send(());
-            }
+pub(super) struct DispatchGuard<'a> {
+    inner: &'a Inner,
+}
+
+impl DispatchGuard<'_> {
+    fn finish_inner(inner: &Inner) {
+        let prev = inner.dispatch_state.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev & DISPATCH_COUNT_MASK > 0, "dispatch counter underflow");
+        if (prev & DISPATCH_COUNT_MASK) == 1 {
+            inner.dispatches_drained.notify_waiters();
         }
     }
-    #[cfg(feature = "trace")]
-    warn!("event_bus.control_loop.stopped");
+}
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        Self::finish_inner(self.inner);
+    }
+}
+
+/// Owning variant of [`DispatchGuard`], for dispatches accepted now but run in a spawned task.
+pub(super) struct OwnedDispatchGuard(Arc<Inner>);
+
+impl Drop for OwnedDispatchGuard {
+    fn drop(&mut self) {
+        DispatchGuard::finish_inner(&self.0);
+    }
 }

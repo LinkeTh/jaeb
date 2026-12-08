@@ -4,7 +4,7 @@ use std::any::type_name;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use jaeb::{DeadLetter, EventBus, HandlerResult, SubscriptionPolicy, SyncEventHandler};
+use jaeb::{DeadLetter, EventBus, EventHandler, HandlerResult, SubscriptionPolicy, SyncEventHandler};
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 type SnapshotEntries = Vec<(
@@ -28,7 +28,7 @@ struct DeadLetterCounter {
 }
 
 impl SyncEventHandler<DeadLetter> for DeadLetterCounter {
-    fn handle(&self, _event: &DeadLetter) -> HandlerResult {
+    fn handle(&self, _event: &DeadLetter, _bus: &EventBus) -> HandlerResult {
         self.count.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -78,10 +78,9 @@ async fn publish_increments_event_counter() {
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
 
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let _sub = bus
-        .subscribe::<MetricEvent, _, _>(|_event: &MetricEvent| Ok(()))
-        .await
+        .subscribe::<MetricEvent, _, _>(|_event: &MetricEvent, _bus: &EventBus| Ok(()))
         .expect("subscribe");
 
     for _ in 0..3 {
@@ -100,10 +99,9 @@ async fn listener_dispatch_records_histogram_values() {
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
 
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let _sub = bus
-        .subscribe::<MetricEvent, _, _>(|_event: &MetricEvent| Ok(()))
-        .await
+        .subscribe::<MetricEvent, _, _>(|_event: &MetricEvent, _bus: &EventBus| Ok(()))
         .expect("subscribe");
 
     for _ in 0..4 {
@@ -122,12 +120,14 @@ async fn retry_metrics_error_counter_tracks_terminal_failure() {
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
 
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let policy = SubscriptionPolicy::default().with_max_retries(2).with_dead_letter(false);
 
     let _sub = bus
-        .subscribe_with_policy::<RetryMetricEvent, _, _>(|_event: RetryMetricEvent| async move { Err::<(), _>("always fail".into()) }, policy)
-        .await
+        .subscribe_with_policy::<RetryMetricEvent, _, _>(
+            |_event: RetryMetricEvent, _bus: EventBus| async move { Err::<(), _>("always fail".into()) },
+            policy,
+        )
         .expect("subscribe");
 
     bus.publish(RetryMetricEvent).await.expect("publish");
@@ -136,6 +136,19 @@ async fn retry_metrics_error_counter_tracks_terminal_failure() {
     let snapshot = snapshotter.snapshot().into_vec();
     let value = counter_value(&snapshot, "eventbus.handler.error", &[("event", type_name::<RetryMetricEvent>())]);
     assert_eq!(value, 1);
+    // Every handler metric uses the `handler` key; an unnamed listener is labelled by its id.
+    let labelled = counter_value(
+        &snapshot,
+        "eventbus.handler.error",
+        &[("event", type_name::<RetryMetricEvent>()), ("handler", "listener #1")],
+    );
+    assert_eq!(labelled, 1, "unnamed listener must get handler=\"listener #1\"");
+    let samples = histogram_samples(
+        &snapshot,
+        "eventbus.handler.duration",
+        &[("event", type_name::<RetryMetricEvent>()), ("handler", "listener #1")],
+    );
+    assert_eq!(samples, 3, "every attempt is timed with the same handler label");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -144,19 +157,17 @@ async fn dead_letter_publication_is_counted() {
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
 
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let dead_letter_hits = Arc::new(AtomicUsize::new(0));
 
     let _dl = bus
         .subscribe_dead_letters(DeadLetterCounter {
             count: Arc::clone(&dead_letter_hits),
         })
-        .await
         .expect("subscribe dead letters");
 
     let _sub = bus
-        .subscribe::<DeadLetterMetricEvent, _, _>(|_event: &DeadLetterMetricEvent| Err::<(), _>("boom".into()))
-        .await
+        .subscribe::<DeadLetterMetricEvent, _, _>(|_event: DeadLetterMetricEvent, _bus: EventBus| async move { Err::<(), _>("boom".into()) })
         .expect("subscribe failing handler");
 
     bus.publish(DeadLetterMetricEvent).await.expect("publish");
@@ -175,10 +186,9 @@ async fn dead_letter_counter_fires_on_creation() {
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
 
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let _sub = bus
-        .subscribe::<DeadLetterMetricEvent, _, _>(|_event: &DeadLetterMetricEvent| Err::<(), _>("boom".into()))
-        .await
+        .subscribe::<DeadLetterMetricEvent, _, _>(|_event: DeadLetterMetricEvent, _bus: EventBus| async move { Err::<(), _>("boom".into()) })
         .expect("subscribe failing handler");
 
     bus.publish(DeadLetterMetricEvent).await.expect("publish");
@@ -195,11 +205,13 @@ async fn dead_letter_counter_does_not_fire_when_disabled() {
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
 
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let policy = SubscriptionPolicy::default().with_dead_letter(false);
     let _sub = bus
-        .subscribe_with_policy::<DeadLetterMetricEvent, _, _>(|_event: DeadLetterMetricEvent| async move { Err::<(), _>("boom".into()) }, policy)
-        .await
+        .subscribe_with_policy::<DeadLetterMetricEvent, _, _>(
+            |_event: DeadLetterMetricEvent, _bus: EventBus| async move { Err::<(), _>("boom".into()) },
+            policy,
+        )
         .expect("subscribe");
 
     bus.publish(DeadLetterMetricEvent).await.expect("publish");
@@ -217,8 +229,8 @@ async fn dead_letter_counter_includes_handler_label_when_named() {
     let _guard = metrics::set_default_local_recorder(&recorder);
 
     struct NamedFailHandler;
-    impl SyncEventHandler<DeadLetterMetricEvent> for NamedFailHandler {
-        fn handle(&self, _: &DeadLetterMetricEvent) -> HandlerResult {
+    impl EventHandler<DeadLetterMetricEvent> for NamedFailHandler {
+        async fn handle(&self, _: &DeadLetterMetricEvent, _bus: &EventBus) -> HandlerResult {
             Err("always fail".into())
         }
         fn name(&self) -> Option<&'static str> {
@@ -226,8 +238,8 @@ async fn dead_letter_counter_includes_handler_label_when_named() {
         }
     }
 
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
-    let _sub = bus.subscribe::<DeadLetterMetricEvent, _, _>(NamedFailHandler).await.expect("subscribe");
+    let bus = EventBus::builder().build().expect("valid config");
+    let _sub = bus.subscribe::<DeadLetterMetricEvent, _, _>(NamedFailHandler).expect("subscribe");
 
     bus.publish(DeadLetterMetricEvent).await.expect("publish");
     bus.shutdown().await.expect("shutdown");
@@ -239,6 +251,12 @@ async fn dead_letter_counter_includes_handler_label_when_named() {
         &[("event", type_name::<DeadLetterMetricEvent>()), ("handler", "named-fail-handler")],
     );
     assert_eq!(value, 1, "dead letter counter must include handler label when handler is named");
+    let errors = counter_value(
+        &snapshot,
+        "eventbus.handler.error",
+        &[("event", type_name::<DeadLetterMetricEvent>()), ("handler", "named-fail-handler")],
+    );
+    assert_eq!(errors, 1, "handler.error uses the `handler` key (not `listener`)");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -247,10 +265,9 @@ async fn metrics_snapshot_after_shutdown_contains_recorded_values() {
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
 
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let _sub = bus
-        .subscribe::<MetricEvent, _, _>(|_event: &MetricEvent| Ok(()))
-        .await
+        .subscribe::<MetricEvent, _, _>(|_event: &MetricEvent, _bus: &EventBus| Ok(()))
         .expect("subscribe");
 
     bus.publish(MetricEvent).await.expect("publish");
@@ -267,10 +284,9 @@ async fn concurrent_publish_metrics_coherent() {
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
 
-    let bus = EventBus::builder().buffer_size(256).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let _sub = bus
-        .subscribe::<MetricEvent, _, _>(|_event: &MetricEvent| Ok(()))
-        .await
+        .subscribe::<MetricEvent, _, _>(|_event: &MetricEvent, _bus: &EventBus| Ok(()))
         .expect("subscribe");
 
     let mut tasks = tokio::task::JoinSet::new();
@@ -292,4 +308,59 @@ async fn concurrent_publish_metrics_coherent() {
     let snapshot = snapshotter.snapshot().into_vec();
     let value = counter_value(&snapshot, "eventbus.publish", &[("event", type_name::<MetricEvent>())]);
     assert_eq!(value, 200);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retry_counter_counts_retries_that_later_succeed() {
+    #[derive(Clone)]
+    struct FlakyEvent;
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
+    let bus = EventBus::builder().build().expect("valid config");
+    let policy = SubscriptionPolicy::default()
+        .with_max_retries(2)
+        .with_retry_strategy(jaeb::RetryStrategy::Fixed(std::time::Duration::from_millis(1)));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let _sub = bus
+        .subscribe_with_policy::<FlakyEvent, _, _>(
+            move |_: &FlakyEvent, _: &EventBus| -> HandlerResult {
+                if counter.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err("flaky".into())
+                } else {
+                    Ok(())
+                }
+            },
+            policy,
+        )
+        .expect("subscribe");
+
+    bus.publish(FlakyEvent).await.expect("third attempt succeeds");
+    bus.shutdown().await.expect("shutdown");
+
+    let snapshot = snapshotter.snapshot().into_vec();
+    let labels = [("event", type_name::<FlakyEvent>()), ("handler", "listener #1")];
+    assert_eq!(counter_value(&snapshot, "eventbus.handler.retry", &labels), 2, "one per retry");
+    assert_eq!(counter_value(&snapshot, "eventbus.handler.error", &labels), 0, "no terminal failure");
+}
+
+#[derive(Clone, Debug)]
+struct UnheardEvent;
+
+#[tokio::test(flavor = "current_thread")]
+async fn publish_without_listeners_is_counted() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
+    let bus = EventBus::builder().build().expect("valid config");
+    bus.publish(UnheardEvent).await.expect("publish");
+    bus.shutdown().await.expect("shutdown");
+
+    let snapshot = snapshotter.snapshot().into_vec();
+    let value = counter_value(&snapshot, "eventbus.publish", &[("event", type_name::<UnheardEvent>())]);
+    assert_eq!(value, 1);
 }

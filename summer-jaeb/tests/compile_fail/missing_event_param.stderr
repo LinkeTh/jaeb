@@ -3,11 +3,3 @@ error: #[event_listener] function must have at least one parameter (the event)
   |
 7 | async fn on_event() -> HandlerResult {
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-warning: unused import: `jaeb::HandlerResult`
- --> tests/compile_fail/missing_event_param.rs:3:5
-  |
-3 | use jaeb::HandlerResult;
-  |     ^^^^^^^^^^^^^^^^^^^
-  |
-  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

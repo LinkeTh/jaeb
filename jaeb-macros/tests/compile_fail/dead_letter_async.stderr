@@ -1,0 +1,5 @@
+error: #[dead_letter_handler] must be synchronous — remove `async` (dead-letter handlers implement SyncEventHandler)
+ --> tests/compile_fail/dead_letter_async.rs:6:1
+  |
+6 | async fn on_dead_letter(event: &DeadLetter) -> HandlerResult {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

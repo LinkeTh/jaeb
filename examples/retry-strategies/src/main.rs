@@ -23,7 +23,7 @@ struct FlakyHandler {
 }
 
 impl EventHandler<Job> for FlakyHandler {
-    async fn handle(&self, _event: &Job) -> HandlerResult {
+    async fn handle(&self, _event: &Job, _bus: &EventBus) -> HandlerResult {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
         if attempt <= self.fail_count {
             println!("[{}] attempt {attempt}: failing", self.label);
@@ -38,7 +38,7 @@ impl EventHandler<Job> for FlakyHandler {
 
 #[tokio::main]
 async fn main() {
-    let bus = EventBus::builder().buffer_size(64).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
 
     // Fixed: wait 50ms between each retry.
     let fixed_policy = SubscriptionPolicy::default()
@@ -54,7 +54,6 @@ async fn main() {
             },
             fixed_policy,
         )
-        .await
         .expect("subscribe failed");
 
     // Exponential: 25ms, 50ms, 100ms, ...
@@ -74,7 +73,6 @@ async fn main() {
             },
             exp_policy,
         )
-        .await
         .expect("subscribe failed");
 
     // ExponentialWithJitter: randomised delay up to the exponential cap.
@@ -94,13 +92,11 @@ async fn main() {
             },
             jitter_policy,
         )
-        .await
         .expect("subscribe failed");
 
     bus.publish(Job).await.expect("publish failed");
 
-    // Let retries complete, then shut down.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // shutdown waits for the retries to finish.
     bus.shutdown().await.expect("shutdown failed");
 
     println!("done");

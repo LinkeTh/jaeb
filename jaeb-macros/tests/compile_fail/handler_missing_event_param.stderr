@@ -1,0 +1,5 @@
+error: #[handler] function must have at least one parameter (the event)
+ --> tests/compile_fail/handler_missing_event_param.rs:6:1
+  |
+6 | async fn on_event() -> HandlerResult {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

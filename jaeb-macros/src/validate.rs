@@ -1,37 +1,8 @@
 //! Validation and extraction helpers for handler function signatures.
 
+use jaeb_macro_support::{extract_wrapper_inner_type, parse_injected_params};
 use syn::punctuated::Punctuated;
 use syn::{FnArg, Ident, Pat, PatType, Token, Type};
-
-/// Extract `T` from `&T`.
-pub(crate) fn extract_ref_type(ty: &Type) -> Option<&Type> {
-    if let Type::Reference(syn::TypeReference { elem, mutability, .. }) = ty
-        && mutability.is_none()
-    {
-        return Some(elem.as_ref());
-    }
-    None
-}
-
-/// Check if the type's last path segment is `DeadLetter`.
-pub(crate) fn is_dead_letter_type(ty: &Type) -> bool {
-    if let Type::Path(type_path) = ty
-        && let Some(seg) = type_path.path.segments.last()
-    {
-        return seg.ident == "DeadLetter";
-    }
-    false
-}
-
-/// Check if the type's last path segment is `HandlerResult`.
-pub(crate) fn is_handler_result_type(ty: &Type) -> bool {
-    if let Type::Path(type_path) = ty
-        && let Some(seg) = type_path.path.segments.last()
-    {
-        return seg.ident == "HandlerResult";
-    }
-    false
-}
 
 // ── Dep<T> parameters ────────────────────────────────────────────────────────
 
@@ -49,30 +20,20 @@ pub(crate) struct DepParam {
 
 /// Parse `Dep<T>` parameters from parameter position 1 onwards.
 ///
-/// The first parameter (position 0) is always the event reference and is
-/// skipped. Every subsequent parameter must be of the form `Dep<T>` or the
-/// call returns a compile error.
-pub(crate) fn parse_dep_params(inputs: &Punctuated<FnArg, Token![,]>) -> syn::Result<Vec<DepParam>> {
-    let mut params = Vec::new();
-
-    for arg in inputs.iter().skip(1) {
-        let FnArg::Typed(pat_ty) = arg else {
-            return Err(syn::Error::new_spanned(arg, "unexpected `self` parameter in handler"));
-        };
-
-        let (name, inner_ty) = parse_dep_param(pat_ty)?;
-        params.push(DepParam { name, inner_ty });
-    }
-
-    Ok(params)
+/// Returns `(dep_params, bus_pos)`. `bus_pos` is the index among the `Dep<T>`
+/// arguments where the (single) `&EventBus` parameter sits, so the call keeps the
+/// declared argument order. A compile error is returned if a
+/// parameter at position 1+ is neither `Dep<T>` nor `&EventBus`.
+pub(crate) fn parse_dep_params(inputs: &Punctuated<FnArg, Token![,]>) -> syn::Result<(Vec<DepParam>, Option<usize>)> {
+    parse_injected_params(inputs, "handler", parse_dep_param)
 }
 
-fn parse_dep_param(pat_ty: &PatType) -> syn::Result<(Ident, Type)> {
+fn parse_dep_param(pat_ty: &PatType) -> syn::Result<DepParam> {
     // Verify the type annotation is `Dep<T>` and extract `T`.
-    let inner_ty = extract_dep_inner_type(&pat_ty.ty).ok_or_else(|| {
+    let inner_ty = extract_wrapper_inner_type(&pat_ty.ty, "Dep").ok_or_else(|| {
         syn::Error::new_spanned(
             &pat_ty.ty,
-            "handler dependency parameter type must be `Dep<T>`; \
+            "handler dependency parameter type must be `Dep<T>` (or `bus: &EventBus`); \
              add `use jaeb::Dep` and annotate as `Dep(name): Dep<MyType>` or `name: Dep<MyType>`",
         )
     })?;
@@ -86,21 +47,7 @@ fn parse_dep_param(pat_ty: &PatType) -> syn::Result<(Ident, Type)> {
         )
     })?;
 
-    Ok((name, inner_ty))
-}
-
-/// Extract `T` from the type `Dep<T>`.
-fn extract_dep_inner_type(ty: &Type) -> Option<Type> {
-    if let Type::Path(type_path) = ty
-        && let Some(seg) = type_path.path.segments.last()
-        && seg.ident == "Dep"
-        && let syn::PathArguments::AngleBracketed(args) = &seg.arguments
-        && args.args.len() == 1
-        && let syn::GenericArgument::Type(inner) = &args.args[0]
-    {
-        return Some(inner.clone());
-    }
-    None
+    Ok(DepParam { name, inner_ty })
 }
 
 /// Extract the binding name from a `Dep(name)` tuple-struct pattern or a

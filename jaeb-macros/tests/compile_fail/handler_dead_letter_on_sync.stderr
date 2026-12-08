@@ -1,0 +1,5 @@
+error: `dead_letter` has no effect on sync handlers: a failing sync handler is returned from `publish` as `EventBusError::HandlerFailed`; remove `dead_letter` (or make the handler async)
+ --> tests/compile_fail/handler_dead_letter_on_sync.rs:8:11
+  |
+8 | #[handler(dead_letter = true)]
+  |           ^^^^^^^^^^^

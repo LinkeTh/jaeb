@@ -1,70 +1,25 @@
 use std::any::TypeId;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use tokio::sync::{Mutex, Semaphore};
-
-use super::tracker::AsyncTaskTracker;
-use super::types::{
-    AsyncListenerEntry, ErasedMiddleware, ListenerEntry, ListenerKind, RegistrySnapshot, SyncListenerEntry, TypeSlot, TypedMiddlewareEntry,
-    TypedMiddlewareSlot,
-};
-use super::worker::AsyncSlotWorker;
-use crate::types::{HandlerInfo, SubscriptionId};
+use super::types::{ErasedMiddleware, ListenerEntry, ListenerKind, RegistrySnapshot, TypeSlot, TypedMiddlewareSlot, listener_sort_key};
+use crate::types::{HandlerInfo, SubscriptionId, SubscriptionPolicy};
 
 struct MutableTypeSlot {
     event_name: &'static str,
+    /// Kept in dispatch order (see [`listener_sort_key`]) so a rebuild never re-sorts.
     listeners: Vec<ListenerEntry>,
     middlewares: Vec<TypedMiddlewareSlot>,
-    sync_gate: Arc<Mutex<()>>,
-    async_semaphore: Option<Arc<Semaphore>>,
-    worker: Option<AsyncSlotWorker>,
+    /// Immutable view handed to snapshots; rebuilt only when this slot changes.
+    cached: Arc<TypeSlot>,
 }
 
 impl MutableTypeSlot {
-    fn to_snapshot_slot(&self) -> Arc<TypeSlot> {
-        let mut sync_listeners: Vec<SyncListenerEntry> = Vec::new();
-        let mut async_listeners: Vec<AsyncListenerEntry> = Vec::new();
-        let mut has_async_middleware = false;
-        for listener in &self.listeners {
-            match &listener.kind {
-                ListenerKind::Sync(handler) => sync_listeners.push(SyncListenerEntry {
-                    id: listener.id,
-                    handler: Arc::clone(handler),
-                    subscription_policy: listener.subscription_policy,
-                    name: listener.name,
-                    once: listener.once,
-                    fired: listener.fired.as_ref().map(Arc::clone),
-                }),
-                ListenerKind::Async(handler) => async_listeners.push(AsyncListenerEntry {
-                    id: listener.id,
-                    handler: Arc::clone(handler),
-                    subscription_policy: listener.subscription_policy,
-                    name: listener.name,
-                    once: listener.once,
-                    fired: listener.fired.as_ref().map(Arc::clone),
-                }),
-            }
-        }
-        sync_listeners.sort_by(|a, b| b.subscription_policy.priority.cmp(&a.subscription_policy.priority));
-        async_listeners.sort_by(|a, b| b.subscription_policy.priority.cmp(&a.subscription_policy.priority));
-
-        for middleware in &self.middlewares {
-            if matches!(middleware.middleware, TypedMiddlewareEntry::Async(_)) {
-                has_async_middleware = true;
-                break;
-            }
-        }
-
-        Arc::new(TypeSlot {
-            sync_listeners: sync_listeners.into(),
-            async_listeners: async_listeners.into(),
+    fn rebuild(&mut self) {
+        self.cached = Arc::new(TypeSlot {
+            listeners: self.listeners.as_slice().into(),
             middlewares: self.middlewares.clone().into(),
-            has_async_middleware,
-            sync_gate: Arc::clone(&self.sync_gate),
-            async_semaphore: self.async_semaphore.as_ref().map(Arc::clone),
-            worker: self.worker.clone(),
-        })
+        });
     }
 }
 
@@ -78,69 +33,54 @@ pub(crate) struct MutableRegistry {
     slots: HashMap<TypeId, MutableTypeSlot>,
     global_middlewares: Vec<(SubscriptionId, ErasedMiddleware)>,
     index: HashMap<SubscriptionId, IndexEntry>,
-    type_names: HashMap<TypeId, &'static str>,
-    max_concurrent_async: Option<usize>,
-    tracker: Arc<AsyncTaskTracker>,
 }
 
 impl MutableRegistry {
-    pub(crate) fn new(max_concurrent_async: Option<usize>, tracker: Arc<AsyncTaskTracker>) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             slots: HashMap::new(),
             global_middlewares: Vec::new(),
             index: HashMap::new(),
-            type_names: HashMap::new(),
-            max_concurrent_async,
-            tracker,
         }
     }
 
     fn ensure_slot(&mut self, event_type: TypeId, event_name: &'static str) -> &mut MutableTypeSlot {
-        self.type_names.entry(event_type).or_insert(event_name);
         self.slots.entry(event_type).or_insert_with(|| MutableTypeSlot {
             event_name,
             listeners: Vec::new(),
             middlewares: Vec::new(),
-            sync_gate: Arc::new(Mutex::new(())),
-            async_semaphore: self.max_concurrent_async.map(|n| Arc::new(Semaphore::new(n))),
-            worker: None,
+            cached: Arc::default(),
         })
     }
 
-    pub(crate) fn add_listener(&mut self, event_type: TypeId, event_name: &'static str, listener: ListenerEntry) {
-        let is_async = matches!(listener.kind, ListenerKind::Async(_));
-        let tracker = Arc::clone(&self.tracker);
-        let slot = self.ensure_slot(event_type, event_name);
-        slot.listeners.push(listener.clone());
-        // Lazily create a persistent worker when the first async listener arrives.
-        if is_async && slot.worker.is_none() {
-            slot.worker = Some(AsyncSlotWorker::spawn(tracker));
+    /// Rebuild the cached view of one type slot, dropping the slot once it is empty.
+    fn rebuild_slot(&mut self, event_type: TypeId) {
+        let Some(slot) = self.slots.get_mut(&event_type) else { return };
+        if slot.listeners.is_empty() && slot.middlewares.is_empty() {
+            self.slots.remove(&event_type);
+        } else {
+            slot.rebuild();
         }
+    }
+
+    pub(crate) fn add_listener(&mut self, event_type: TypeId, event_name: &'static str, listener: ListenerEntry) {
         self.index.insert(listener.id, IndexEntry::Listener(event_type));
+        let listeners = &mut self.ensure_slot(event_type, event_name).listeners;
+        let key = listener_sort_key(&listener);
+        let at = listeners.partition_point(|l| listener_sort_key(l) < key);
+        listeners.insert(at, listener);
+        self.rebuild_slot(event_type);
     }
 
     pub(crate) fn add_typed_middleware(&mut self, event_type: TypeId, event_name: &'static str, middleware: TypedMiddlewareSlot) {
-        self.ensure_slot(event_type, event_name).middlewares.push(middleware.clone());
         self.index.insert(middleware.id, IndexEntry::TypedMiddleware(event_type));
+        self.ensure_slot(event_type, event_name).middlewares.push(middleware);
+        self.rebuild_slot(event_type);
     }
 
     pub(crate) fn add_global_middleware(&mut self, id: SubscriptionId, middleware: ErasedMiddleware) {
         self.global_middlewares.push((id, middleware));
         self.index.insert(id, IndexEntry::GlobalMiddleware);
-    }
-
-    pub(crate) fn remove_once(&mut self, subscription_id: SubscriptionId) {
-        let Some(IndexEntry::Listener(event_type)) = self.index.get(&subscription_id) else {
-            return;
-        };
-        if let Some(slot) = self.slots.get_mut(event_type) {
-            slot.listeners.retain(|l| l.id != subscription_id);
-            if slot.listeners.is_empty() && slot.middlewares.is_empty() {
-                self.slots.remove(event_type);
-                self.type_names.remove(event_type);
-            }
-        }
-        self.index.remove(&subscription_id);
     }
 
     pub(crate) fn remove_subscription(&mut self, subscription_id: SubscriptionId) -> bool {
@@ -151,76 +91,68 @@ impl MutableRegistry {
                 before != self.global_middlewares.len()
             }
             Some(IndexEntry::Listener(event_type)) => {
-                if let Some(slot) = self.slots.get_mut(&event_type) {
-                    let before = slot.listeners.len();
-                    slot.listeners.retain(|l| l.id != subscription_id);
-                    let removed = before != slot.listeners.len();
-                    if slot.listeners.is_empty() && slot.middlewares.is_empty() {
-                        self.slots.remove(&event_type);
-                        self.type_names.remove(&event_type);
-                    }
-                    removed
-                } else {
-                    false
-                }
+                let Some(slot) = self.slots.get_mut(&event_type) else { return false };
+                let before = slot.listeners.len();
+                slot.listeners.retain(|l| l.id != subscription_id);
+                let removed = before != slot.listeners.len();
+                self.rebuild_slot(event_type);
+                removed
             }
             Some(IndexEntry::TypedMiddleware(event_type)) => {
-                if let Some(slot) = self.slots.get_mut(&event_type) {
-                    let before = slot.middlewares.len();
-                    slot.middlewares.retain(|m| m.id != subscription_id);
-                    let removed = before != slot.middlewares.len();
-                    if slot.listeners.is_empty() && slot.middlewares.is_empty() {
-                        self.slots.remove(&event_type);
-                        self.type_names.remove(&event_type);
-                    }
-                    removed
-                } else {
-                    false
-                }
+                let Some(slot) = self.slots.get_mut(&event_type) else { return false };
+                let before = slot.middlewares.len();
+                slot.middlewares.retain(|m| m.id != subscription_id);
+                let removed = before != slot.middlewares.len();
+                self.rebuild_slot(event_type);
+                removed
             }
             None => false,
         }
     }
 
+    /// Assemble a snapshot from the cached per-slot views (cheap `Arc` clones, no re-sorting).
     pub(crate) fn snapshot(&self) -> RegistrySnapshot {
-        let mut by_type = HashMap::with_capacity(self.slots.len());
-        for (type_id, slot) in &self.slots {
-            by_type.insert(*type_id, slot.to_snapshot_slot());
-        }
-        let global_has_async_middleware = self
-            .global_middlewares
-            .iter()
-            .any(|(_, middleware)| matches!(middleware, ErasedMiddleware::Async(_)));
         RegistrySnapshot {
-            by_type,
+            by_type: self.slots.iter().map(|(type_id, slot)| (*type_id, Arc::clone(&slot.cached))).collect(),
             global_middlewares: self.global_middlewares.clone().into(),
-            global_has_async_middleware,
         }
     }
 
-    pub(crate) fn stats(
-        &self,
-        in_flight_async: usize,
-        queue_capacity: usize,
-        publish_permits_available: usize,
-        shutdown_called: bool,
-    ) -> crate::types::BusStats {
-        let mut subscriptions_by_event: HashMap<&'static str, Vec<HandlerInfo>> = HashMap::new();
+    pub(crate) fn stats(&self, in_flight_async: usize, dispatches_in_flight: usize) -> crate::types::BusStats {
+        let mut subscriptions_by_event = BTreeMap::new();
         let mut total_subscriptions = 0usize;
         let mut registered_event_types = Vec::new();
+        let mut typed_middlewares = BTreeMap::new();
 
-        for (type_id, slot) in &self.slots {
+        for slot in self.slots.values() {
+            if !slot.middlewares.is_empty() {
+                typed_middlewares.insert(slot.event_name, slot.middlewares.len());
+            }
             if slot.listeners.is_empty() {
                 continue;
             }
-            let event_name = self.type_names.get(type_id).copied().unwrap_or(slot.event_name);
+            let event_name = slot.event_name;
             registered_event_types.push(event_name);
+            // The cached slot holds the listeners in dispatch order.
             let infos: Vec<HandlerInfo> = slot
+                .cached
                 .listeners
                 .iter()
-                .map(|l| HandlerInfo {
-                    subscription_id: l.id,
-                    name: l.name,
+                .map(|l| {
+                    let is_async = matches!(l.kind, ListenerKind::Async(_));
+                    // Report what applies: sync listeners ignore timeout and dead_letter; `name` is the effective one.
+                    let policy = SubscriptionPolicy {
+                        name: l.name,
+                        timeout: l.subscription_policy.timeout.filter(|_| is_async),
+                        dead_letter: l.subscription_policy.dead_letter && is_async,
+                        ..l.subscription_policy
+                    };
+                    HandlerInfo {
+                        subscription_id: l.id,
+                        name: l.name,
+                        policy,
+                        is_async,
+                    }
                 })
                 .collect();
             total_subscriptions += infos.len();
@@ -229,17 +161,14 @@ impl MutableRegistry {
 
         registered_event_types.sort_unstable();
 
-        let publish_in_flight = queue_capacity.saturating_sub(publish_permits_available);
-
         crate::types::BusStats {
             total_subscriptions,
             subscriptions_by_event,
             registered_event_types,
-            queue_capacity,
-            publish_permits_available,
-            publish_in_flight,
+            dispatches_in_flight,
             in_flight_async,
-            shutdown_called,
+            global_middlewares: self.global_middlewares.len(),
+            typed_middlewares,
         }
     }
 }

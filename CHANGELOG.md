@@ -5,6 +5,405 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Breaking Changes
+
+- `EventBusError::HandlerFailed` no longer repeats the handler's error in its `Display`
+  (`listener #N ('name') failed for <event> after <n> attempt(s)`); the error stays available as `source()` and the
+  `error` field, so error reporters (`anyhow`'s `{:#}`, `tracing`) no longer print it twice.
+- The `jaeb-testing` workspace crate is removed (it was unpublished and unused); see "Testing" in USAGE.md.
+
+### Fixed
+
+- `max_concurrent_async` above Tokio's `Semaphore::MAX_PERMITS` no longer panics in `build()`; it is clamped.
+- Calling `EventBusBuilder::deps` twice merges the containers instead of silently dropping the first; a type supplied
+  by both fails `build()` with `ConfigError::DuplicateDependency`.
+- `EventBusError::InvalidConfig` no longer returns its `ConfigError` from `source()` (it is already in the message).
+- A rejected subscribe (async `DeadLetter` listener) no longer uses up a listener id.
+- An empty listener name (`with_name("")`, or a handler whose `name()` is `Some("")`) means "no name", as in the macros.
+- `#[handler]`/`#[dead_letter_handler]` on a function like `_1st` reports a clear error instead of panicking.
+- Publishing `Arc<X>`/`Box<X>` with no listener logs the WARN `publish.no_listener` again on toolchains whose
+  `type_name` spelling differs (e.g. nightly); detection now matches the path segment, not the full prefix.
+- A listener with `max_retries = usize::MAX` no longer panics with an overflow when `handler.retry` is logged.
+- A very large `shutdown_timeout` no longer panics at shutdown; it behaves as unbounded.
+- `RetryStrategy::ExponentialWithJitter` with a huge `base`/`max` no longer overflows.
+- `#[handler]`, `#[dead_letter_handler]` and `#[event_listener]` on functions named `event` or `bus` compile.
+- `#[event_listener]` no longer clashes with user types named `Handler` or `Registrar`.
+- The USAGE.md "Testing" capture helper runs its listener first (`order = i32::MIN`), so a failing sync listener no
+  longer stops it and every published event is captured.
+- Examples: `axum-integration` and `axum-integration-macros` shut the bus down after the server stopped accepting
+  requests (it used to drain inside the shutdown signal, so requests arriving meanwhile got 503).
+- Examples: `macro-handlers` and `jaeb-demo` no longer sleep before `shutdown`, which already waits for async work.
+- Docs: corrected `retry_if` (timeouts arrive as `HandlerTimedOut`; panics never reach it), `EventBusError::Stopped`
+  (`stats` keeps working), the jitter source, `BusStats::total_subscriptions` (listeners only), unsubscribing
+  builder-registered handlers, and the summer-jaeb install instructions (`SummerJaeb::new()`, all three crates).
+
+### Changed
+
+- An exponential `RetryStrategy` with a zero `base` or `max < base` is rejected: `subscribe_with_policy` returns
+  `ConfigError::InvalidRetryStrategy`, and the macros report it at compile time.
+- MSRV is 1.96 (checked in CI).
+- `unsubscribe` of an id that is already gone no longer rebuilds the registry snapshot.
+- Docs: `max_concurrent_async` states that publishes from inside an async handler queue without bound.
+- Examples: `closure-handlers`, `retry-strategies`, `dead-letters` and `concurrency-limit` no longer sleep before
+  `shutdown`; `observability-stack` drops two unused dependencies.
+- Macro errors for `timeout_ms`/`dead_letter` on sync handlers and for policy attributes on dead-letter handlers point at
+  the offending attribute and name it; on error the original fn is still emitted, so direct calls to it add no errors.
+- `ConfigError::ZeroHandlerTimeout` message names both `handler_timeout` and `SubscriptionPolicy::timeout`.
+- Subscribe/unsubscribe keep a type's listeners sorted on insert instead of re-sorting on every change.
+- CI: compile-fail (trybuild) tests run in one job pinned to rustc 1.96.0 (skipped elsewhere via `JAEB_SKIP_TRYBUILD`),
+  which also checks the MSRV; `cargo test -p jaeb` runs with default and with all features.
+
+## [0.6.0] - 2026-12-08
+
+### Breaking Changes
+
+- Every non-unit `EventBusError` variant is a struct variant: `InvalidConfig { error }` and `MissingDependency { type_name }`
+  (were tuple variants), as is `ConfigError::DuplicateDependency { type_name }`. Migration: `InvalidConfig(e)` ->
+  `InvalidConfig { error: e, .. }`, `MissingDependency(t)` -> `MissingDependency { type_name: t, .. }`.
+- A reference event type is rejected by `subscribe*`, `add_typed_*middleware`, `publish` and `publish_detached` with the new
+  `ConfigError::ReferenceEventType { type_name }`. It used to come from `|e: &X, bus: EventBus| async move { .. }`, which
+  compiled but subscribed to `&'static X`, so publishing `X` never reached it. This also rejects deliberate `&'static T`
+  events such as `bus.publish("literal")`; migration: wrap the value in a newtype (`struct Notice(&'static str)`).
+
+- `shutdown_timeout` defaults to 30 s (`EventBusBuilder::DEFAULT_SHUTDOWN_TIMEOUT`) instead of none, so a self-republishing
+  listener or a bus wedged at the `max_concurrent_async` limit cannot hang process exit; work still running then is
+  aborted and `shutdown` returns `ShutdownTimeout`. Migration: `.shutdown_timeout(d)` for a longer deadline, or the new
+  `.shutdown_timeout_unbounded()` for the old behaviour. summer-jaeb's `shutdown_timeout_secs` inherits the default.
+- A panicking middleware is reported as the new `EventBusError::MiddlewarePanicked { event_name, message }` instead of
+  `MiddlewareRejected { reason: "middleware panicked: .." }`, so a rejection always means a deliberate `Reject`. A `dead_letter.dropped` caused by a middleware panic logs at ERROR.
+
+- Handler metrics use one label key, `handler`, and every series has it: the listener's name, or `listener #N` when it has
+  none. Before, `eventbus.handler.error` used `listener`, and unnamed listeners had no label at all.
+- `BusStats::subscriptions_by_event` and `typed_middlewares` are `BTreeMap`s (sorted by event name) instead of `HashMap`s.
+- Inserting the same type into `Deps` twice makes `build()` fail with the new `ConfigError::DuplicateDependency { type_name }`
+  (before, the last value silently won).
+
+- `SubscriptionId` numbers listeners and middleware separately (each from 1) and displays as `listener #N` /
+  `middleware #N`; `as_u64()` is the number within its kind and the new `is_middleware()` tells them apart. Before, one
+  counter served both, so the first listener after two middlewares was `listener #3`.
+- `EventBusError::MiddlewareRejected` is now `#[non_exhaustive] MiddlewareRejected { event_name, reason }`, displayed as
+  `middleware rejected <event>: <reason>`. Migration: `MiddlewareRejected(reason)` -> `MiddlewareRejected { reason, .. }`.
+
+- `EventBusError::HandlerFailed` displays one shape for every listener: `listener #N ('name') failed for <event> after <n>
+  attempt(s): <error>`, with the `('name')` part only when the listener has a name (was `handler 'name' failed ...` for
+  named listeners).
+- A handler timeout now fails with the public `HandlerTimedOut` error (was a plain message error); a panic with the public
+  `HandlerPanicked`. Their `Display` text is unchanged.
+
+- Retries are configured per listener only: `EventBusBuilder::build` now fails with
+  `ConfigError::RetryInDefaultPolicy` when the `default_subscription_policy` sets `max_retries`, `retry_strategy` or
+  `retry_if`, so a bus-wide retry no longer silently retries validators and sync listeners. Migration: move the retry
+  settings to the listeners that need them (`#[handler(retries = N)]` or `bus.default_policy().with_max_retries(N)`).
+- A panicking handler (sync or async) is no longer retried, whatever its `max_retries`: a panic is a bug, not a
+  transient fault. It still fails terminally (`HandlerFailed` for sync, a dead letter for async).
+- A handler struct that does not override `name()` is now named after its type without the module path
+  (`OrderAuditor`) instead of `None`, in `stats()`, logs, metrics and `DeadLetter::handler_name`. Plain `fn` items get
+  their function name; closures stay unnamed. `#[handler(name = "")]` / `#[event_listener(name = "")]` still mean no name.
+
+- Global middleware (`add_middleware`, `add_sync_middleware`) no longer sees `DeadLetter` events, so an allow-list can no
+  longer drop failure records by accident. Use typed middleware for `DeadLetter` (`add_typed_sync_middleware::<DeadLetter, _>`)
+  to filter dead letters; its rejections are still logged as `dead_letter.dropped`.
+- `SubscriptionPolicy::priority` / `with_priority` are renamed to `order` / `with_order` and now follow Spring's `@Order`:
+  the **lower** value runs first (default `0`, ties by registration order). Migration: negate old `priority` values.
+  The `#[handler]` and `#[event_listener]` attribute `priority = N` is now `order = N`.
+- Sync and async listeners of one event type now run in a single order (lower `order` first, ties by registration order).
+  Async listeners are spawned when their turn comes instead of all before the sync listeners, so an async listener ranked
+  below a slow sync listener starts only after that sync listener returns.
+- `#[handler]` / `#[dead_letter_handler]`: `Dep(x): Dep<T>` now binds `x: &T` (and `x: Dep<T>` is a `Dep<&T>`). Dependencies are
+  cloned once at `build()` instead of on every event. Code that moved the owned value (e.g. into `tokio::spawn`) must `.clone()` it.
+- `#[handler]` / `#[dead_letter_handler]` no longer replace the function with a same-name `const`: the function stays
+  callable (e.g. from unit tests, with `Dep<T>` parameters rewritten to `Dep<&T>`), and you register the generated
+  PascalCase struct instead. Migration: `.handler(on_order)` -> `.handler(OnOrderHandler)`,
+  `.dead_letter(on_dead_letter)` -> `.dead_letter(OnDeadLetterHandler)`. Passing the function still compiles to an error
+  whose note names the struct. `#[event_listener]` is unaffected.
+- A panicking sync listener now reports `"handler panicked: <msg>"`, the same text as async listeners (was `"<msg>"`).
+- summer-jaeb: `TypedListenerRegistrar::register` is now a plain `fn` instead of returning a boxed future. Only affects
+  hand-written registrars; `#[event_listener]` is unaffected.
+- Registry operations are now synchronous (drop the `.await`): `subscribe`, `subscribe_with_policy`, `subscribe_dead_letters`,
+  all `add_*middleware*`, `unsubscribe`, `Subscription::unsubscribe`, `stats` and `EventBusBuilder::build`.
+  `publish` and `shutdown` stay async.
+- `HandlerDescriptor::register` and `DeadLetterDescriptor::register_dead_letter` now return `Result<Subscription, EventBusError>`
+  directly instead of a boxed future.
+- One `SubscriptionPolicy { order, max_retries, retry_strategy, dead_letter }` replaces `AsyncSubscriptionPolicy` /
+  `SyncSubscriptionPolicy` (both removed). `default_subscription_policy(SubscriptionPolicy)` replaces
+  `default_subscription_policies(SubscriptionDefaults)` on `EventBusBuilder`.
+  Migration: `.default_subscription_policies(SubscriptionDefaults { policy, .. })` -> `.default_subscription_policy(policy)`.
+- Retries without a `RetryStrategy` now wait 100 ms (`SubscriptionPolicy::DEFAULT_RETRY_DELAY`) instead of retrying immediately.
+  Use `RetryStrategy::Fixed(Duration::ZERO)` for the old behaviour.
+- A sync listener that fails terminally (after retries, or by panicking) now makes `publish` return
+  `EventBusError::HandlerFailed { event_name, subscription_id, handler_name, attempts, error }` and stops all later
+  listeners, sync and async (Spring semantics). Async listeners spawned before it keep running. Sync failures no longer
+  produce dead letters (`dead_letter` is ignored for sync listeners); dead letters are for async failures only.
+- `EventBusError` no longer implements `PartialEq`/`Eq`; use `matches!(err, EventBusError::Stopped)`.
+- `DeadLetter::error` is now `Arc<dyn Error + Send + Sync>` instead of `String`; use `error.downcast_ref::<MyError>()` or
+  `error.to_string()`.
+- `#[non_exhaustive]` added to `EventBusError`, `ConfigError`, `RetryStrategy`, `MiddlewareDecision`, `DeadLetter`, `BusStats`,
+  `HandlerInfo`, and `SubscriptionPolicy`. Build `SubscriptionPolicy` via `default()` + `with_*` and add `_` arms to matches.
+  The `EventBusError::HandlerFailed` variant is also `#[non_exhaustive]`: destructure it with `..`.
+- `tracing` is now a required dependency.
+- `#[handler]` and `#[event_listener]` reject `dead_letter` on sync functions (it had no effect: sync failures are returned from
+  `publish`). Remove the attribute or make the handler async.
+- summer-jaeb: requires summer-rs 0.7 (was 0.5). No API changes in summer-jaeb itself.
+- summer-jaeb: an invalid `[jaeb]` section (wrong types, or unknown keys via `deny_unknown_fields`) now panics at startup instead of
+  silently falling back to defaults. A missing section still means defaults.
+- `SyncFnMode` and `AsyncFnMode` are removed: closures now implement `SyncEventHandler` / `EventHandler` directly. Code that named
+  them in a turbofish uses `SyncMode` / `AsyncMode`. A hand-written `impl SyncEventHandler<E> for fn(&E, &EventBus) -> HandlerResult`
+  now conflicts with the built-in impl; delete it.
+- `EventBus::is_healthy()` is renamed to `is_running()`: it only reports whether `shutdown` has been called.
+- `TestBus` and the `test-utils` feature are removed. Migration: build the bus from your app's own builder and capture events with a sync
+  listener that pushes into an `Arc<Mutex<Vec<E>>>` (see "Testing" in USAGE.md).
+- `SubscriptionPolicy` has a new public field `retry_if` (the struct is `#[non_exhaustive]`, so only exhaustive
+  destructuring is affected).
+
+### Changed
+
+- A publish of `Arc<X>` / `Box<X>` that no listener hears logs `publish.no_listener` at WARN (was debug), with a hint that
+  listeners subscribe the inner type. The README documents the variant shapes of `EventBusError` and `ConfigError`.
+
+- An async (or dead-letter) listener failure the handler marked `non_retryable` logs `handler.failed` at WARN (a deliberate
+  decline); exhausted retries, timeouts and panics stay ERROR.
+- `stats()` reports each listener's effective policy: for sync listeners `timeout = None` and `dead_letter = false`, and
+  `policy.name` is the listener's name (same as `HandlerInfo::name`).
+
+- Docs: the README no longer claims follow-up publishes "cannot deadlock" under `max_concurrent_async` (publishes from
+  tasks a handler spawns and awaits can), and says what happens when every handle is dropped without `shutdown`.
+
+- Docs (README): why async closures take `E, EventBus` by value and need `E: Clone`; `retry_if` also decides timeout retries (`HandlerTimedOut`);
+  an async `DeadLetter` listener through generic `subscribe` fails only at runtime; the compatible `metrics` version
+  (0.24) and what `eventbus.publish` counts; all `ConfigError`s; the annotated-closure form of builder typed middleware.
+
+- `DeadLetter` is defined at the crate root, so its event name (stats keys, logs, metric labels) is `jaeb::DeadLetter`
+  instead of `jaeb::types::DeadLetter`.
+- Docs: `publish_detached` returns `Err(Stopped)` when the bus no longer accepts events and only logs failures of the
+  detached publish; visibility advice covers `main.rs` / `tests/` next to a library (`pub`); the README names
+  `EventBusError::InvalidConfig(ConfigError::..)` and `shutdown_timeout(d)`, and says a timed-out shutdown aborts the
+  remaining async listener tasks mid-run (later `shutdown` calls report `ShutdownTimeout` again); the USAGE testing
+  example bounds `wait_idle()` with a timeout.
+
+- `stats()` returns `BusStats` instead of `Result<BusStats, EventBusError>` and keeps working after `shutdown`, so the
+  final state (e.g. after a `ShutdownTimeout`) can be inspected. Migration: drop the `?` / `.expect(..)`.
+- The `handler.retry` log field `retries_left` now counts the retry about to run (`retries_left=1` means one more attempt),
+  instead of reading one too low.
+- Docs: the `publish_detached` example no longer uses `let _ =`, and "Coming from Spring" warns that `let _ = bus.publish(e);`
+  in a sync listener publishes nothing. Handler-function visibility advice is `pub(crate)` everywhere; the `EventBus`
+  shutdown docs name the drain and `stats()` exceptions; `Subscription::id()` is documented in the README.
+
+- A terminal **sync** listener failure now logs `handler.failed` at WARN instead of ERROR: `publish` returns it to the
+  caller, so an expected business rejection no longer looks like an alert. Async and dead-letter listener failures and
+  panics still log at ERROR.
+- `Subscription` is no longer `#[must_use]`: dropping it never unsubscribes, so `let _ =` is no longer needed.
+  `SubscriptionGuard` (which does unsubscribe on drop) keeps `#[must_use]`.
+- docs.rs builds with all features, so the macros (`macros`) are documented.
+- Docs: the README and `#[handler]` docs list the `retry_strategy` values and what each requires, the README and
+  USAGE.md show the four middleware trait signatures, the `publish` docs now say an unheard event is logged at debug
+  level (`publish.no_listener`) instead of "silently dropped", and the README recommends `pub(crate)` for handler
+  functions so a private event type does not trigger a `private_interfaces` warning.
+
+- The "not a jaeb event handler" diagnostic no longer suggests `Clone` as the cause for un-annotated sync closures; it points
+  at missing argument types first.
+- During `shutdown`, async listeners that are still running may keep publishing follow-up events (`publish` and
+  `publish_detached`), as in Spring; they are delivered and shutdown waits for them. Other publishers still get `Stopped`.
+- Spawning an async listener no longer takes a global mutex; a timed-out shutdown cancels tasks through a shared signal.
+- Subscribing or unsubscribing rebuilds only the affected event type instead of every listener of every type.
+- `publish` no longer holds an `arc-swap` guard across `.await` points.
+- README documents the `SubscriptionPolicy` defaults (`dead_letter = true`), that `handler_timeout` applies to async listeners
+  only, and that caught panics are still printed by the default panic hook.
+- `jaeb-macros` and `summer-jaeb-macros` are versioned 0.6.0 (both had kept their old version although the macros changed).
+- README: "Coming from Spring" notes (`order` matches `@Order`; sync listeners publish follow-ups with `publish_detached`).
+- `order` now also orders async listener spawn order; sync listeners can retry. `#[handler]` and `#[event_listener]` accept
+  `order` on async and `retries`/retry strategies on sync handlers.
+- `#[handler]`, `#[dead_letter_handler]` and `#[event_listener]` share one attribute parser/validator in the new
+  `jaeb-macro-support` crate. Retry attribute errors now point at the offending attribute instead of the whole function.
+- Failures are always logged, independent of the `trace` feature: `handler.failed` (error; warn for a sync listener
+  failure that `publish` returns and for a `non_retryable` error, see above), `handler.retry` (warn),
+  new `dead_letter.dropped` (warn, middleware rejected or panicked on a `DeadLetter`), and `dead_letter.no_listener` (debug).
+  The `trace` feature now only adds span propagation and trace-level events.
+- Dead-letter handler failures now log as `handler.failed` (was `dead_letter_handler.failed`).
+- `max_concurrent_async` now applies backpressure: `publish` waits for a permit before spawning, and the permit is held for the whole
+  task including retries. Publishes from inside an async handler do not wait (the spawned task waits instead), so a
+  handler's own follow-up publishes do not deadlock (publishes from tasks it spawns and awaits still can). The handler duration metric excludes permit wait and retry backoff.
+- Concurrent publishers of the same event type no longer serialize behind each other's sync listeners (per-type sync lock removed).
+  Listener order within one `publish` is unchanged.
+- summer-jaeb: the plugin now calls `EventBus::shutdown()` from a summer shutdown hook, draining async listeners;
+  `shutdown_timeout_secs` is now effective. A shutdown timeout is logged, not propagated.
+- Calling `shutdown` from an async middleware no longer hangs: like inside an async listener, it closes the bus, drains in the
+  background and returns `Ok(())` at once.
+- `examples/sync-handler` is merged into `examples/basic-pubsub`, which now shows async and sync listeners ordered by `order`.
+- The published crate no longer ships the README screenshots, `AGENTS.md` or CI files; README images use absolute URLs so they
+  render on crates.io and docs.rs.
+- Docs: `#[event_listener]` listeners with equal `order` have no defined relative order (registration follows `inventory`
+  link order); give distinct values when order matters.
+- `#[handler]`, `#[dead_letter_handler]` and `#[event_listener]`: `retry_max_ms` with `retry_strategy = "fixed"` is a
+  compile error instead of being silently ignored.
+- The handler macros reject functions with type or const generic parameters with a clear error (was E0282 inside
+  generated code).
+- `max_concurrent_async` backpressure now applies to publishes made from *another* bus's async handler; only publishes
+  from this bus's own async handlers defer the permit wait.
+
+### Added
+
+- `eventbus.handler.retry` counter (labels `event`, `handler`): one per retry, so failures that later succeed are visible
+  (`eventbus.handler.error` counts terminal failures only).
+
+- A wait of more than 5 s for a `max_concurrent_async` permit logs a `publish.permit_wait` warning (with the listener and
+  whether the wait was deferred into the listener's task), so a bus wedged by a handler awaiting a spawned task that
+  publishes is visible instead of silent. A permit that is free is taken without a timer.
+
+- `DeadLetter::permanent`: `true` when retries were cut short (`NonRetryable`, a `retry_if` rejection, a panic), `false`
+  when they ran out, so a dead-letter consumer can tell a permanent failure from an exhausted one.
+
+- `HandlerInfo::policy` and `HandlerInfo::is_async`, so `stats()` shows each listener's order, retries, timeout and
+  dead-letter setting.
+
+- `sync_middleware_fn`, `typed_sync_middleware_fn::<E, _>`, `sync_handler_fn::<E, _>` and `async_handler_fn::<E, _, _>`:
+  closure helpers whose `Fn` bound lets rustc infer the parameter types, so closures need no annotations.
+
+- Sync closures implement `SyncMiddleware` / `TypedSyncMiddleware<E>` (annotate the parameters). The middleware traits
+  have `on_unimplemented` diagnostics, e.g. an async closure passed to `add_middleware` says to use sync middleware.
+- `EventBusBuilder::{middleware, sync_middleware, typed_middleware, typed_sync_middleware}`: `build()` installs builder
+  middleware before registering any handler.
+- `HandlerTimedOut` (`timeout()`) and `HandlerPanicked` (`message()`) error types, to recognise a timeout or panic in a
+  `DeadLetter` or `HandlerFailed` with `downcast_ref`.
+- `DeadLetter::event_as::<E>()` and `BusStats::listeners_for::<E>()`.
+- USAGE.md "Testing" section: reuse the app's builder and capture events with a sync listener.
+
+- `SubscriptionPolicy::timeout` / `with_timeout`: per-listener timeout for async listeners, overriding the bus-wide
+  `handler_timeout`; `#[handler]` / `#[event_listener]` attribute `timeout_ms = N` (a compile error on sync functions).
+  A zero timeout is rejected with `ConfigError::ZeroHandlerTimeout`.
+- `SubscriptionPolicy::name` / `with_name`: name a listener (e.g. a closure) for `stats()`, logs, metrics and
+  `DeadLetter::handler_name`. Ignored in the builder's default policy.
+- `BusStats::global_middlewares` and `BusStats::typed_middlewares` (count per event type).
+- `trace` feature: trace-level `dispatch.start`, `dispatch.listener`, `handler.completed` and `middleware.rejected` events
+  (previously only subscribe/unsubscribe were traced).
+- `EventBus::publish_detached(event)`: publish from a sync listener (or any non-async code inside a Tokio runtime) without
+  awaiting. The publish runs as a tracked task; an event accepted before `shutdown` is delivered before `shutdown` returns
+  (unless `shutdown_timeout` expires first). Detached publishes are not ordered relative to each other.
+  Errors are logged as `publish_detached.failed`.
+- `EventBus::default_policy()` returns the bus-level default subscription policy.
+- Passing something that is not a handler to `subscribe*` now gets a readable compiler error, including the hint that async
+  closures need a `Clone` event type.
+- `ConfigError::ZeroHandlerTimeout`: `build()` rejects `handler_timeout(Duration::ZERO)` (it failed every async handler).
+- `NonRetryable` / `non_retryable(err)`: return `Err(non_retryable(e))` from a handler to fail without retries (e.g. a
+  declined payment or failed validation). The failure is otherwise handled as usual (dead letter or `HandlerFailed`), and
+  the bus unwraps the marker so `error.downcast_ref::<MyError>()` works.
+- `SubscriptionPolicy::with_retry_if(fn)` / `retry_if`: a predicate that decides per error whether to retry. Also available as
+  the `retry_if = path::to_fn` attribute on `#[handler]` and `#[event_listener]` (requires `retries`).
+- `EventBus::wait_idle()`: wait until no publish is dispatching and no async listener (including
+  follow-up publishes) is running, instead of polling `stats()`. Called from inside the bus's own work it returns immediately.
+- `publish` of an event type with no listener logs a debug-level `publish.no_listener` event.
+- Passing a `#[dead_letter_handler]` struct to `.handler(..)` now gets a compiler note pointing to `.dead_letter(..)`.
+- Documented that the generated `XxxHandler` struct has the function's visibility (make the fn `pub(crate)` to register
+  it from another module).
+- Documented the `bus: &EventBus` parameter of `#[handler]` functions (for publishing follow-up events).
+
+### Fixed
+
+- `stats()` lists each event type's listeners in dispatch order, as documented (it listed them in registration order).
+
+- `#[handler]`, `#[dead_letter_handler]` and `#[event_listener]` accept any spelling of `HandlerResult`
+  (`Result<(), HandlerError>`, type aliases): the compiler checks the return type instead of a name match, and reports a
+  mismatch at the return type.
+- Docs: `subscribe_with_policy` replaces the bus default policy; README/USAGE examples now start from
+  `bus.default_policy()` so bus-wide settings such as `dead_letter` are kept.
+- A `#[handler]`/`#[event_listener]` with any policy attribute (e.g. only `order`) no longer drops the bus default policy
+  (e.g. default retries); unset attributes now keep `default_subscription_policy`.
+
+- Calling `EventBus::shutdown()` from inside an async listener no longer hangs (or aborts its own caller). It closes the bus,
+  returns `Ok(())` at once and drains in a background task; a timeout there is logged as `bus.shutdown.failed`.
+- `SubscriptionGuard` now reliably unsubscribes on drop, including outside a Tokio runtime.
+- One failing dead-letter listener no longer prevents the remaining dead-letter listeners from running.
+- A bus dropped without `shutdown()` is now freed together with its listeners and the resources they hold. Listeners keep only
+  a weak bus handle; an invocation after the last `EventBus` handle is gone fails with "event bus was dropped".
+- Subscribing an async handler to `DeadLetter` now returns `EventBusError::InvalidConfig(ConfigError::AsyncDeadLetterListener)`
+  instead of panicking on every later registry operation.
+- A `publish` waiting for a `max_concurrent_async` permit when the shutdown deadline passes now returns `EventBusError::Stopped`
+  instead of `Ok(())` with its async listeners silently dropped.
+- `publish(dead_letter)` (e.g. re-publishing a received `DeadLetter`) now reaches dead-letter listeners; it returned `Ok(())`
+  without running any listener.
+- README/USAGE: removed the non-existent `examples/fire-once` entry, stale `.await`s and old policy types.
+- A second or concurrent `shutdown()` call returned `Ok(())` immediately; every call now waits for in-flight publishes and
+  async listeners to drain, and reports `ShutdownTimeout` if an earlier or concurrent call's timeout aborted listeners.
+- `subscribe_dead_letters` now accepts a closure `|dl: &DeadLetter, bus: &EventBus| -> HandlerResult`.
+- During `shutdown`, follow-ups published by sync listeners and middleware of an accepted dispatch (e.g. a chain of
+  `publish_detached` calls from sync listeners) are now delivered; only the first hop was, later hops were dropped silently.
+- `#[handler]`: a `bus: &EventBus` parameter declared before a `Dep<T>` parameter no longer fails to compile (the bus was
+  always passed last); a second `&EventBus` parameter is now a clear compile error. Same fix for `#[event_listener]` with
+  `Component` parameters.
+- `EventBusError::MissingDependency` now says that `Deps` matches exact types (`T` vs `Arc<T>`).
+- Docs: `SyncEventHandler` recommends `publish_detached` for follow-ups; a failing sync listener skips all later listeners
+  (not just sync ones); `subscribe` lists the real closure shapes and the `AsyncDeadLetterListener` error; event type names are `std::any::type_name` values.
+- Unsubscribing a listener that owns a `SubscriptionGuard` no longer deadlocks: the old snapshot is dropped after the
+  registry lock is released.
+- `Subscription` and `SubscriptionGuard` hold a weak bus reference, so a listener that stores its own subscription no
+  longer keeps a dropped bus alive. Once the bus is gone, `unsubscribe` returns `EventBusError::Stopped`.
+- Calling `shutdown` again after a timed-out shutdown returns `ShutdownTimeout` immediately instead of waiting the full
+  timeout again.
+- The `eventbus.publish` metric also counts publishes that have no listeners and no global middleware.
+- `#[handler]`/`#[dead_letter_handler]` on a raw-identifier function (`fn r#type`) no longer panics; the default
+  listener name (also for `#[event_listener]`) drops the `r#`.
+- Generated macro code uses absolute paths for `Option`/`Some`/`None`/`Clone`, so `use MyEnum::{Some, None}` in the
+  caller's module no longer breaks it.
+- A `Dep`/`Component` parameter named `bus`, `deps` or `app` no longer clashes with the generated registration code.
+
+### Removed
+
+- `SubscriptionDefaults` and `default_subscription_policies(...)`.
+- `AsyncSubscriptionPolicy` / `SyncSubscriptionPolicy` type aliases: use `SubscriptionPolicy`.
+- `BusStats::shutdown_called`. Use `EventBus::is_running()`.
+- Unused internal fire-once machinery (no public API impact).
+
+## [0.5.0] - 2026-04-16
+
+### Breaking Changes
+
+- Subscription policy configuration is now mode-specific:
+    - `AsyncSubscriptionPolicy { max_retries, retry_strategy, dead_letter }`
+    - `SyncSubscriptionPolicy { priority, dead_letter }`
+    - `SubscriptionDefaults { policy, sync_policy }`
+- `#[handler]` and `#[event_listener]` now reject `priority` on async handlers with explicit compile-time diagnostics.
+- `EventBusBuilder::default_subscription_policies(...)` and `TestBusBuilder::default_subscription_policies(...)` now replace the old singular
+  default-policy configuration and select async vs sync defaults by handler mode.
+- `EventHandler::handle` now takes `&EventBus` as a second parameter:
+  `fn handle(&self, event: &E, bus: &EventBus) -> impl Future<Output = HandlerResult> + Send`.
+- `SyncEventHandler::handle` now takes `&EventBus` as a second parameter:
+  `fn handle(&self, event: &E, bus: &EventBus) -> HandlerResult`.
+- Sync closure handlers now require the signature `Fn(&E, &EventBus) -> HandlerResult`.
+- Async closure handlers now require the signature `Fn(E, EventBus) -> Fut`.
+- Removed **Once-off subscriptions.** `EventBus::subscribe_once()`
+
+### Changed
+
+- Removed the failure/dead-letter control loop; terminal listener failures are now finalized directly.
+- Async dispatch now spawns one tracked Tokio task per listener invocation instead of routing through per-listener runtimes.
+- Shutdown now stops ingress, drains accepted publish dispatch tasks, and waits for tracked async work before timing out or aborting tasks.
+- Equal-priority listener ordering is now deterministic FIFO by registration order during snapshot rebuilds.
+- `EventBus::subscribe()` now picks defaults by dispatch mode instead of normalizing a catch-all public policy.
+- `BusStats::in_flight_async` now reports tracked in-flight async tasks.
+- `EventBus::is_healthy()` now reflects whether the bus is still running rather than the status of a separate control task.
+- `README.md`, `USAGE.md`, examples, and inline docs were updated to reflect the split async/sync policy model and direct async task spawning.
+
+### Fixed
+
+- `SubscriptionGuard::drop` no longer panics when dropped outside an active Tokio runtime; it only spawns best-effort async cleanup when a runtime
+  handle is available.
+- Fixed a shutdown hang where queued async work could miss job-completion accounting if listener runtime state dropped before the worker finished.
+
+### Added
+
+- Trybuild compile-fail coverage for `jaeb-macros` and `summer-jaeb` macros, including async-priority rejection and invalid handler/dead-letter
+  signatures.
+- Handlers can now publish events, query `stats`, or perform
+  other bus operations directly from inside the handler body via the `bus` parameter.
+- `#[handler]` macro: declare `bus: &EventBus` as an optional parameter in handler
+  functions to receive bus access. Dead-letter handlers (`#[dead_letter_handler]`)
+  cannot use this parameter (compile-time error).
+- `#[event_listener]` macro: same support — declare `bus: &EventBus` alongside
+  `Component<T>` params. Dead-letter listeners cannot use this parameter.
+- `tests/bus_in_handler.rs` — integration tests covering async/sync struct handlers,
+  async/sync closure handlers, and the `#[handler]` macro all using bus access.
+
 ## [0.4.0] - 2026-04-12
 
 ### Added
@@ -23,11 +422,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are a compile-time error.
 - `#[handler]` and `#[dead_letter_handler]` support `Dep<T>` parameters for
   build-time dependency injection.
-  - Supported syntax forms: `Dep(name): Dep<T>` (destructured) and
-    `name: Dep<T>` (plain identifier).
-  - Multiple `Dep<T>` parameters are supported.
-  - Missing dependencies return `EventBusError::MissingDependency` at build
-    time.
+    - Supported syntax forms: `Dep(name): Dep<T>` (destructured) and
+      `name: Dep<T>` (plain identifier).
+    - Multiple `Dep<T>` parameters are supported.
+    - Missing dependencies return `EventBusError::MissingDependency` at build
+      time.
 - `EventBusError::MissingDependency(String)` variant.
 - `tests/builder_handlers.rs` — integration tests for descriptor and DI
   registration.
@@ -548,7 +947,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Graceful `shutdown()` that drains queued messages and waits for in-flight
   async handlers.
 - `EventBus::builder()` with `EventBusBuilder` for fine-grained configuration:
-    - `buffer_size` -- internal channel capacity.
     - `handler_timeout` -- per-invocation timeout; exceeded handlers are treated
       as failures eligible for retry / dead-letter.
     - `max_concurrent_async` -- semaphore-bounded async task concurrency.

@@ -1,0 +1,5 @@
+error: #[dead_letter_handler] first parameter must be `&DeadLetter`
+ --> tests/compile_fail/dead_letter_wrong_first_param.rs:9:27
+  |
+9 | fn on_dead_letter(event: &MyEvent) -> HandlerResult {
+  |                           ^^^^^^^

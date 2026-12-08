@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use jaeb::{EventBus, RetryStrategy, SubscriptionPolicy, SyncSubscriptionPolicy};
+use jaeb::{EventBus, RetryStrategy, SubscriptionPolicy};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -41,7 +41,7 @@ pub fn launch_simulation(config: SimConfig, viz: Arc<Mutex<VisualizationState>>)
     let (tx, rx) = mpsc::unbounded_channel::<SimEvent>();
 
     // Build the event bus
-    let mut builder = EventBus::builder().buffer_size(config.bus.buffer_size);
+    let mut builder = EventBus::builder();
 
     if config.bus.handler_timeout_ms > 0 {
         builder = builder.handler_timeout(Duration::from_millis(config.bus.handler_timeout_ms));
@@ -49,12 +49,11 @@ pub fn launch_simulation(config: SimConfig, viz: Arc<Mutex<VisualizationState>>)
     if config.bus.max_concurrent_async > 0 {
         builder = builder.max_concurrent_async(config.bus.max_concurrent_async);
     }
-    builder = builder.default_subscription_policy(SubscriptionPolicy::default());
 
     let shutdown_timeout = Duration::from_millis(config.bus.shutdown_timeout_ms);
     builder = builder.shutdown_timeout(shutdown_timeout);
 
-    let bus = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(builder.build())).expect("failed to build EventBus");
+    let bus = builder.build().expect("failed to build EventBus");
 
     let bus_clone = bus.clone();
     let tx_clone = tx.clone();
@@ -81,7 +80,7 @@ pub fn launch_simulation(config: SimConfig, viz: Arc<Mutex<VisualizationState>>)
                         cfg: listener_cfg,
                         tx: tx_clone.clone(),
                     };
-                    let _ = bus_clone.subscribe_with_policy::<SimEnvelopeEvent, _, _>(handler, policy).await;
+                    let _ = bus_clone.subscribe_with_policy::<SimEnvelopeEvent, _, _>(handler, policy);
                 }
                 HandlerMode::Sync => {
                     let handler = MockSyncHandler {
@@ -89,11 +88,8 @@ pub fn launch_simulation(config: SimConfig, viz: Arc<Mutex<VisualizationState>>)
                         cfg: listener_cfg.clone(),
                         tx: tx_clone.clone(),
                     };
-                    let no_retry = SyncSubscriptionPolicy {
-                        priority: 0,
-                        dead_letter: listener_cfg.dead_letter,
-                    };
-                    let _ = bus_clone.subscribe_with_policy::<SimEnvelopeEvent, _, _>(handler, no_retry).await;
+                    let no_retry = SubscriptionPolicy::default().with_dead_letter(listener_cfg.dead_letter);
+                    let _ = bus_clone.subscribe_with_policy::<SimEnvelopeEvent, _, _>(handler, no_retry);
                 }
             }
         }
@@ -103,7 +99,7 @@ pub fn launch_simulation(config: SimConfig, viz: Arc<Mutex<VisualizationState>>)
             tx: tx_clone.clone(),
             listener_lookup: Arc::new(listener_lookup),
         };
-        let _ = bus_clone.subscribe_dead_letters(dl_collector).await;
+        let _ = bus_clone.subscribe_dead_letters(dl_collector);
 
         // Run publish loop
         let total_published = run_publish_loop(
@@ -122,9 +118,7 @@ pub fn launch_simulation(config: SimConfig, viz: Arc<Mutex<VisualizationState>>)
                 }
             }
             StopCondition::Duration(_) => loop {
-                if let Ok(stats) = bus_clone.stats().await
-                    && stats.in_flight_async == 0
-                {
+                if bus_clone.stats().in_flight_async == 0 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;

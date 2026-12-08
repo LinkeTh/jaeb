@@ -35,6 +35,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy -p jaeb --all-targets -- -D warnings
 
   test:
     name: Test (${{ matrix.os }} / ${{ matrix.toolchain }})
@@ -51,7 +52,25 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
-      - run: cargo test --workspace --features metrics
+      # --workspace unifies features (examples enable metrics/trace/macros); this is the build users get by default.
+      - run: cargo test -p jaeb
+      - run: cargo test -p jaeb --all-features
+    env:
+      # trybuild .stderr snapshots are rustc-version specific; they run in the pinned "Compile-fail tests + MSRV" job.
+      JAEB_SKIP_TRYBUILD: "1"
+
+  compile-fail:
+    name: Compile-fail tests + MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # Keep in sync with the rustc that generated the trybuild .stderr snapshots, and with `rust-version` (MSRV).
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p jaeb-macros -p summer-jaeb
+      - run: cargo check -p jaeb -p jaeb-macros -p jaeb-macro-support -p summer-jaeb -p summer-jaeb-macros --all-features
 
   doc:
     name: Documentation

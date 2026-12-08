@@ -15,7 +15,7 @@ struct Counter {
 }
 
 impl SyncEventHandler<Signal> for Counter {
-    fn handle(&self, _event: &Signal) -> HandlerResult {
+    fn handle(&self, _event: &Signal, _bus: &EventBus) -> HandlerResult {
         self.count.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -25,11 +25,11 @@ impl SyncEventHandler<Signal> for Counter {
 
 #[tokio::test]
 async fn cloned_bus_shares_state() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let count = Arc::new(AtomicUsize::new(0));
 
     // Subscribe on the original handle.
-    let _ = bus.subscribe(Counter { count: Arc::clone(&count) }).await.expect("subscribe");
+    let _ = bus.subscribe(Counter { count: Arc::clone(&count) }).expect("subscribe");
 
     // Clone and publish on the clone.
     let bus2 = bus.clone();

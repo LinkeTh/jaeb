@@ -1,0 +1,5 @@
+error: #[dead_letter_handler] can only be applied to free functions, not methods
+ --> tests/compile_fail/dead_letter_method_not_free_fn.rs:9:5
+  |
+9 |     fn on_dead_letter(&self, event: &DeadLetter) -> HandlerResult {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

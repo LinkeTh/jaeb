@@ -2,9 +2,10 @@
 
 Proc macros for [`jaeb`](https://crates.io/crates/jaeb):
 
-- `#[handler]` - turns a free function into a generated JAEB handler struct.
-- `#[dead_letter_handler]` - turns a sync free function on `&DeadLetter` into a
-  generated dead-letter descriptor.
+- `#[handler]` - generates a handler struct for a free function, named in PascalCase plus `Handler`
+  (`fn on_order` → `OnOrderHandler`). Register the struct; the function stays callable.
+- `#[dead_letter_handler]` - the same for a sync free function on `&DeadLetter`
+  (`fn on_dead_letter` → `OnDeadLetterHandler`).
 
 This crate is also re-exported from `jaeb` behind the `macros` feature.
 
@@ -14,12 +15,10 @@ This crate is also re-exported from `jaeb` behind the `macros` feature.
 use jaeb::{Dep, Deps, EventBus, HandlerResult, handler};
 use std::sync::Arc;
 
-#[derive(Clone)]
 struct OrderPlaced {
     id: u64,
 }
 
-#[derive(Clone)]
 struct AuditLog;
 
 #[handler]
@@ -31,11 +30,9 @@ async fn on_order(event: &OrderPlaced, Dep(_audit): Dep<Arc<AuditLog>>) -> Handl
 #[tokio::main]
 async fn main() -> Result<(), jaeb::EventBusError> {
     let bus = EventBus::builder()
-        .buffer_size(64)
-        .handler(on_order)
+        .handler(OnOrderHandler)
         .deps(Deps::new().insert(Arc::new(AuditLog)))
-        .build()
-        .await?;
+        .build()?;
     bus.publish(OrderPlaced { id: 42 }).await?;
     bus.shutdown().await
 }

@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use jaeb::{EventBus, EventHandler, HandlerResult, RetryStrategy, SubscriptionPolicy, SyncEventHandler};
 
@@ -16,7 +18,7 @@ struct FailOnceAsync {
 }
 
 impl EventHandler<Job> for FailOnceAsync {
-    async fn handle(&self, _event: &Job) -> HandlerResult {
+    async fn handle(&self, _event: &Job, _bus: &EventBus) -> HandlerResult {
         let n = self.attempts.fetch_add(1, Ordering::SeqCst);
         if n == 0 { Err("first attempt fails".into()) } else { Ok(()) }
     }
@@ -27,7 +29,7 @@ struct AlwaysFailSync {
 }
 
 impl SyncEventHandler<Job> for AlwaysFailSync {
-    fn handle(&self, _event: &Job) -> HandlerResult {
+    fn handle(&self, _event: &Job, _bus: &EventBus) -> HandlerResult {
         self.attempts.fetch_add(1, Ordering::SeqCst);
         Err("always fails".into())
     }
@@ -39,7 +41,7 @@ struct FailNTimesAsync {
 }
 
 impl EventHandler<Job> for FailNTimesAsync {
-    async fn handle(&self, _event: &Job) -> HandlerResult {
+    async fn handle(&self, _event: &Job, _bus: &EventBus) -> HandlerResult {
         let n = self.attempts.fetch_add(1, Ordering::SeqCst);
         if n < self.fail_count {
             Err(format!("attempt {n} fails").into())
@@ -54,7 +56,7 @@ struct AlwaysFailAsync {
 }
 
 impl EventHandler<Job> for AlwaysFailAsync {
-    async fn handle(&self, _event: &Job) -> HandlerResult {
+    async fn handle(&self, _event: &Job, _bus: &EventBus) -> HandlerResult {
         self.attempts.fetch_add(1, Ordering::SeqCst);
         Err("always fails".into())
     }
@@ -64,7 +66,7 @@ impl EventHandler<Job> for AlwaysFailAsync {
 
 #[tokio::test]
 async fn retry_policy_retries_async_handler() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let attempts = Arc::new(AtomicUsize::new(0));
 
     let policy = SubscriptionPolicy::default()
@@ -78,7 +80,6 @@ async fn retry_policy_retries_async_handler() {
             },
             policy,
         )
-        .await
         .expect("subscribe");
 
     bus.publish(Job).await.expect("publish");
@@ -90,7 +91,7 @@ async fn retry_policy_retries_async_handler() {
 
 #[tokio::test]
 async fn sync_handler_single_attempt_on_failure() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let attempts = Arc::new(AtomicUsize::new(0));
 
     // Subscribe with default policy (max_retries: 0) — should succeed.
@@ -98,19 +99,19 @@ async fn sync_handler_single_attempt_on_failure() {
         .subscribe(AlwaysFailSync {
             attempts: Arc::clone(&attempts),
         })
-        .await
         .expect("subscribe");
 
-    bus.publish(Job).await.expect("publish");
+    let err = bus.publish(Job).await.expect_err("sync failure propagates");
+    assert!(matches!(err, jaeb::EventBusError::HandlerFailed { attempts: 1, .. }), "got {err:?}");
     bus.shutdown().await.expect("shutdown");
 
-    // Sync handler executes exactly once — no retries.
+    // Default policy has no retries: the sync handler runs exactly once.
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
 async fn retry_multiple_attempts() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let attempts = Arc::new(AtomicUsize::new(0));
 
     // Fail the first 3, succeed on the 4th → need max_retries=3.
@@ -126,7 +127,6 @@ async fn retry_multiple_attempts() {
             },
             policy,
         )
-        .await
         .expect("subscribe");
 
     bus.publish(Job).await.expect("publish");
@@ -136,9 +136,9 @@ async fn retry_multiple_attempts() {
     assert_eq!(attempts.load(Ordering::SeqCst), 4); // 1 initial + 3 retries
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn retry_delay_is_respected() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let attempts = Arc::new(AtomicUsize::new(0));
 
     let policy = SubscriptionPolicy::default()
@@ -153,7 +153,6 @@ async fn retry_delay_is_respected() {
             },
             policy,
         )
-        .await
         .expect("subscribe");
 
     let start = Instant::now();
@@ -164,24 +163,14 @@ async fn retry_delay_is_respected() {
     let elapsed = start.elapsed();
 
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    let expected = Duration::from_millis(50);
-    assert!(
-        elapsed >= expected.mul_f32(0.7),
-        "retry delay too short: expected >= {:?}, got {elapsed:?}",
-        expected.mul_f32(0.7)
-    );
-    assert!(
-        elapsed <= expected.mul_f32(6.0),
-        "retry delay unexpectedly long: expected <= {:?}, got {elapsed:?}",
-        expected.mul_f32(6.0)
-    );
+    assert_eq!(elapsed, Duration::from_millis(50));
 }
 
 // ── RetryStrategy tests ──────────────────────────────────────────────
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn retry_exponential_backoff() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let attempts = Arc::new(AtomicUsize::new(0));
 
     // Exponential: base=25ms, max=200ms → delays: 25ms, 50ms (attempts 0,1)
@@ -200,7 +189,6 @@ async fn retry_exponential_backoff() {
             },
             policy,
         )
-        .await
         .expect("subscribe");
 
     let start = Instant::now();
@@ -209,22 +197,12 @@ async fn retry_exponential_backoff() {
     let elapsed = start.elapsed();
 
     assert_eq!(attempts.load(Ordering::SeqCst), 3); // 1 initial + 2 retries
-    let expected = Duration::from_millis(75);
-    assert!(
-        elapsed >= expected.mul_f32(0.7),
-        "exponential delay too short: expected >= {:?}, got {elapsed:?}",
-        expected.mul_f32(0.7)
-    );
-    assert!(
-        elapsed <= expected.mul_f32(6.0),
-        "exponential delay unexpectedly long: expected <= {:?}, got {elapsed:?}",
-        expected.mul_f32(6.0)
-    );
+    assert_eq!(elapsed, Duration::from_millis(75));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn retry_exponential_caps_at_max() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let attempts = Arc::new(AtomicUsize::new(0));
 
     // Exponential: base=50ms, max=60ms → delays: 50ms, 60ms (capped), 60ms (capped)
@@ -243,7 +221,6 @@ async fn retry_exponential_caps_at_max() {
             },
             policy,
         )
-        .await
         .expect("subscribe");
 
     let start = Instant::now();
@@ -252,22 +229,12 @@ async fn retry_exponential_caps_at_max() {
     let elapsed = start.elapsed();
 
     assert_eq!(attempts.load(Ordering::SeqCst), 4); // 1 initial + 3 retries
-    let expected = Duration::from_millis(170);
-    assert!(
-        elapsed >= expected.mul_f32(0.7),
-        "capped exponential delay too short: expected >= {:?}, got {elapsed:?}",
-        expected.mul_f32(0.7)
-    );
-    assert!(
-        elapsed <= expected.mul_f32(5.0),
-        "capped exponential delay unexpectedly long: expected <= {:?}, got {elapsed:?}",
-        expected.mul_f32(5.0)
-    );
+    assert_eq!(elapsed, Duration::from_millis(170));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn retry_exponential_with_jitter_is_bounded() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
+    let bus = EventBus::builder().build().expect("valid config");
     let attempts = Arc::new(AtomicUsize::new(0));
 
     // Jitter: base=10ms, max=100ms → delays are random in [0, capped]
@@ -286,7 +253,6 @@ async fn retry_exponential_with_jitter_is_bounded() {
             },
             policy,
         )
-        .await
         .expect("subscribe");
 
     let start = Instant::now();
@@ -295,17 +261,16 @@ async fn retry_exponential_with_jitter_is_bounded() {
     let elapsed = start.elapsed();
 
     assert_eq!(attempts.load(Ordering::SeqCst), 3); // 1 initial + 2 retries
-    // Jittered delays are in [0, capped], so total could be near zero.
-    // Upper bound: 10 + 20 = 30ms max before jitter, so total < 100ms easily.
-    assert!(elapsed < Duration::from_millis(500), "expected < 500ms, got {elapsed:?}");
+    // Jittered delays are in [0, capped]: at most 10 + 20 ms.
+    assert!(elapsed <= Duration::from_millis(30), "expected <= 30ms, got {elapsed:?}");
 }
 
-#[tokio::test]
-async fn retry_no_strategy_retries_immediately() {
-    let bus = EventBus::builder().buffer_size(16).build().await.expect("valid config");
+#[tokio::test(start_paused = true)]
+async fn retry_no_strategy_uses_default_delay() {
+    let bus = EventBus::builder().build().expect("valid config");
     let attempts = Arc::new(AtomicUsize::new(0));
 
-    // max_retries with no strategy → retries happen immediately (no delay).
+    // max_retries with no strategy → 100 ms fixed delay between attempts.
     let policy = SubscriptionPolicy::default().with_max_retries(2).with_dead_letter(false);
 
     let _ = bus
@@ -315,17 +280,15 @@ async fn retry_no_strategy_retries_immediately() {
             },
             policy,
         )
-        .await
         .expect("subscribe");
 
-    let start = Instant::now();
+    let start = tokio::time::Instant::now();
     bus.publish(Job).await.expect("publish");
     bus.shutdown().await.expect("shutdown");
     let elapsed = start.elapsed();
 
     assert_eq!(attempts.load(Ordering::SeqCst), 3); // 1 initial + 2 retries
-    // No delay strategy → should complete very fast.
-    assert!(elapsed < Duration::from_millis(100), "expected < 100ms, got {elapsed:?}");
+    assert!(elapsed >= Duration::from_millis(200), "expected >= 200ms, got {elapsed:?}");
 }
 
 #[test]
@@ -365,4 +328,120 @@ fn retry_strategy_delay_for_attempt_jitter_bounded() {
         );
         assert!(delay <= exp_cap, "attempt {attempt}: {delay:?} > cap {exp_cap:?}");
     }
+}
+
+#[tokio::test]
+async fn default_policy_with_retries_is_rejected() {
+    fn never(_: &(dyn std::error::Error + Send + Sync)) -> bool {
+        false
+    }
+    for policy in [
+        SubscriptionPolicy::default().with_max_retries(1),
+        SubscriptionPolicy::default().with_retry_strategy(RetryStrategy::Fixed(Duration::from_millis(1))),
+        SubscriptionPolicy::default().with_retry_if(never),
+    ] {
+        let err = EventBus::builder()
+            .default_subscription_policy(policy)
+            .build()
+            .expect_err("retry settings in the default policy must be rejected");
+        assert!(
+            matches!(
+                err,
+                jaeb::EventBusError::InvalidConfig {
+                    error: jaeb::ConfigError::RetryInDefaultPolicy,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+}
+
+struct FailTwiceSync {
+    attempts: Arc<AtomicUsize>,
+}
+
+impl SyncEventHandler<Job> for FailTwiceSync {
+    fn handle(&self, _event: &Job, _bus: &EventBus) -> HandlerResult {
+        let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+        if n < 2 { Err(format!("attempt {n} fails").into()) } else { Ok(()) }
+    }
+}
+
+struct CountDeadLetters(Arc<AtomicUsize>);
+
+impl SyncEventHandler<jaeb::DeadLetter> for CountDeadLetters {
+    fn handle(&self, _event: &jaeb::DeadLetter, _bus: &EventBus) -> HandlerResult {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sync_handler_retries_then_succeeds_without_dead_letter() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let dead_letters = Arc::new(AtomicUsize::new(0));
+
+    let _ = bus
+        .subscribe_with_policy(
+            FailTwiceSync {
+                attempts: Arc::clone(&attempts),
+            },
+            SubscriptionPolicy::default().with_max_retries(2),
+        )
+        .expect("subscribe");
+    let _ = bus
+        .subscribe_dead_letters(CountDeadLetters(Arc::clone(&dead_letters)))
+        .expect("subscribe dead letters");
+
+    let start = tokio::time::Instant::now();
+    bus.publish(Job).await.expect("publish");
+    // Sync retries complete inside publish; no strategy means the 100 ms default delay.
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert!(start.elapsed() >= Duration::from_millis(200), "elapsed: {:?}", start.elapsed());
+
+    bus.shutdown().await.expect("shutdown");
+    assert_eq!(dead_letters.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn jitter_with_huge_delays_does_not_overflow() {
+    let strategy = RetryStrategy::ExponentialWithJitter {
+        base: Duration::MAX,
+        max: Duration::MAX,
+    };
+    for attempt in [0, 1, 64] {
+        assert!(strategy.delay_for_attempt(attempt) <= Duration::MAX);
+    }
+}
+
+#[test]
+fn exponential_strategy_with_zero_base_or_max_below_base_is_rejected() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let ms = Duration::from_millis;
+    for strategy in [
+        RetryStrategy::Exponential { base: ms(0), max: ms(100) },
+        RetryStrategy::ExponentialWithJitter { base: ms(500), max: ms(100) },
+    ] {
+        let policy = SubscriptionPolicy::default().with_max_retries(2).with_retry_strategy(strategy);
+        let err = bus
+            .subscribe_with_policy(|_: &Job, _: &EventBus| -> HandlerResult { Ok(()) }, policy)
+            .expect_err("invalid exponential strategy must be rejected");
+        assert!(
+            matches!(
+                err,
+                jaeb::EventBusError::InvalidConfig {
+                    error: jaeb::ConfigError::InvalidRetryStrategy { .. },
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+    let ok = SubscriptionPolicy::default()
+        .with_max_retries(2)
+        .with_retry_strategy(RetryStrategy::Exponential { base: ms(100), max: ms(100) });
+    bus.subscribe_with_policy(|_: &Job, _: &EventBus| -> HandlerResult { Ok(()) }, ok)
+        .expect("base == max is valid");
 }

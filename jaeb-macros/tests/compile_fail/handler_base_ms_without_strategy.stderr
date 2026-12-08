@@ -1,0 +1,5 @@
+error: `retry_base_ms` and `retry_max_ms` require `retry_strategy`; add `retry_strategy = "exponential"` (or `"exponential_jitter"` / `"fixed"`)
+ --> tests/compile_fail/handler_base_ms_without_strategy.rs:8:24
+  |
+8 | #[handler(retries = 1, retry_base_ms = 100)]
+  |                        ^^^^^^^^^^^^^

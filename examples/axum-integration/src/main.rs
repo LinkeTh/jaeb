@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use jaeb::{DeadLetter, EventBus, EventBusError, EventHandler, HandlerResult, SubscriptionPolicy, SyncEventHandler, SyncSubscriptionPolicy};
+use jaeb::{DeadLetter, EventBus, EventBusError, EventHandler, HandlerResult, SubscriptionPolicy, SyncEventHandler};
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
@@ -109,7 +109,7 @@ struct NotificationHandler {
 }
 
 impl EventHandler<OrderCreated> for NotificationHandler {
-    async fn handle(&self, event: &OrderCreated) -> HandlerResult {
+    async fn handle(&self, event: &OrderCreated, _bus: &EventBus) -> HandlerResult {
         tokio::time::sleep(Duration::from_millis(10)).await;
         self.mailer.send(&event.customer_email, &format!("Order {} confirmed", event.order_id));
         info!(
@@ -126,7 +126,7 @@ struct InventoryProjectionHandler {
 }
 
 impl EventHandler<OrderCreated> for InventoryProjectionHandler {
-    async fn handle(&self, event: &OrderCreated) -> HandlerResult {
+    async fn handle(&self, event: &OrderCreated, _bus: &EventBus) -> HandlerResult {
         tokio::time::sleep(Duration::from_millis(5)).await;
         self.db.update_inventory(&event.order_id);
         info!(order_id = %event.order_id, "inventory projection updated");
@@ -139,7 +139,7 @@ struct AuditLogHandler {
 }
 
 impl SyncEventHandler<OrderCreated> for AuditLogHandler {
-    fn handle(&self, event: &OrderCreated) -> HandlerResult {
+    fn handle(&self, event: &OrderCreated, _bus: &EventBus) -> HandlerResult {
         self.db.record_audit(&event.order_id, event.total_cents);
         info!(
             order_id = %event.order_id,
@@ -153,7 +153,7 @@ impl SyncEventHandler<OrderCreated> for AuditLogHandler {
 struct DeadLetterLogger;
 
 impl SyncEventHandler<DeadLetter> for DeadLetterLogger {
-    fn handle(&self, dl: &DeadLetter) -> HandlerResult {
+    fn handle(&self, dl: &DeadLetter, _bus: &EventBus) -> HandlerResult {
         warn!(
             event = dl.event_name,
             subscription_id = dl.subscription_id.as_u64(),
@@ -175,20 +175,14 @@ async fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,jaeb=trace,axum_integration=debug".into()))
         .init();
 
-    let bus = EventBus::builder()
-        .buffer_size(256)
-        .max_concurrent_async(64)
-        .default_subscription_policy(SubscriptionPolicy::default().with_priority(0))
-        .build()
-        .await
-        .expect("valid bus config");
+    let bus = EventBus::builder().max_concurrent_async(64).build().expect("valid bus config");
 
     // Construct shared services once; clone the Arc into each handler that
     // needs them at registration time.
     let db = Arc::new(DbPool);
     let mailer = Arc::new(Mailer);
 
-    register_handlers(&bus, &db, &mailer).await.expect("register handlers");
+    register_handlers(&bus, &db, &mailer).expect("register handlers");
 
     let state = AppState {
         bus: bus.clone(),
@@ -208,19 +202,19 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind listener");
     let server = axum::serve(listener, app);
 
-    let shutdown_bus = bus.clone();
-    let shutdown = async move {
+    let ctrl_c = async {
         if let Err(err) = tokio::signal::ctrl_c().await {
             error!(error = %err, "failed to listen for ctrl-c");
         }
         info!("shutdown signal received");
-        if let Err(err) = shutdown_bus.shutdown().await {
-            error!(error = %err, "bus shutdown failed");
-        }
     };
 
-    if let Err(err) = server.with_graceful_shutdown(shutdown).await {
+    if let Err(err) = server.with_graceful_shutdown(ctrl_c).await {
         error!(error = %err, "server exited with error");
+    }
+    // Drain the bus only after the server stopped accepting requests, so none gets a 503 from a stopped bus.
+    if let Err(err) = bus.shutdown().await {
+        error!(error = %err, "bus shutdown failed");
     }
 }
 
@@ -232,29 +226,23 @@ async fn main() {
 // calls `handler.handle(event)` with no extra allocation.
 // ---------------------------------------------------------------------------
 
-async fn register_handlers(bus: &EventBus, db: &Arc<DbPool>, mailer: &Arc<Mailer>) -> Result<(), EventBusError> {
-    let _ = bus
-        .subscribe_with_policy::<OrderCreated, _, _>(
-            NotificationHandler { mailer: mailer.clone() },
-            SubscriptionPolicy::default().with_priority(20).with_max_retries(2),
-        )
-        .await?;
+fn register_handlers(bus: &EventBus, db: &Arc<DbPool>, mailer: &Arc<Mailer>) -> Result<(), EventBusError> {
+    let _ = bus.subscribe_with_policy::<OrderCreated, _, _>(
+        NotificationHandler { mailer: mailer.clone() },
+        SubscriptionPolicy::default().with_max_retries(2),
+    )?;
 
-    let _ = bus
-        .subscribe_with_policy::<OrderCreated, _, _>(
-            InventoryProjectionHandler { db: db.clone() },
-            SubscriptionPolicy::default().with_priority(10).with_max_retries(1),
-        )
-        .await?;
+    let _ = bus.subscribe_with_policy::<OrderCreated, _, _>(
+        InventoryProjectionHandler { db: db.clone() },
+        SubscriptionPolicy::default().with_max_retries(1),
+    )?;
 
-    let _ = bus
-        .subscribe_with_policy::<OrderCreated, _, _>(
-            AuditLogHandler { db: db.clone() },
-            SyncSubscriptionPolicy::default().with_priority(50).with_dead_letter(false),
-        )
-        .await?;
+    let _ = bus.subscribe_with_policy::<OrderCreated, _, _>(
+        AuditLogHandler { db: db.clone() },
+        SubscriptionPolicy::default().with_order(-50).with_dead_letter(false),
+    )?;
 
-    let _ = bus.subscribe_dead_letters(DeadLetterLogger).await?;
+    let _ = bus.subscribe_dead_letters(DeadLetterLogger)?;
     Ok(())
 }
 
@@ -263,7 +251,7 @@ async fn register_handlers(bus: &EventBus, db: &Arc<DbPool>, mailer: &Arc<Mailer
 // ---------------------------------------------------------------------------
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    let bus_healthy = state.bus.is_healthy().await;
+    let bus_healthy = state.bus.is_running();
     let db_connected = state.db.is_connected();
     let mailer_available = state.mailer.is_available();
     let healthy = bus_healthy && db_connected && mailer_available;
@@ -271,27 +259,14 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn stats(State(state): State<AppState>) -> impl IntoResponse {
-    match state.bus.stats().await {
-        Ok(stats) => {
-            let body = serde_json::json!({
-                "total_subscriptions": stats.total_subscriptions,
-                "registered_event_types": stats.registered_event_types,
-                "in_flight_async": stats.in_flight_async,
-                "queue_capacity": stats.queue_capacity,
-                "publish_permits_available": stats.publish_permits_available,
-                "publish_in_flight": stats.publish_in_flight,
-                "shutdown_called": stats.shutdown_called,
-            });
-            (StatusCode::OK, Json(body)).into_response()
-        }
-        Err(err) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ApiError {
-                error: format!("stats unavailable: {err}"),
-            }),
-        )
-            .into_response(),
-    }
+    let stats = state.bus.stats();
+    let body = serde_json::json!({
+        "total_subscriptions": stats.total_subscriptions,
+        "registered_event_types": stats.registered_event_types,
+        "in_flight_async": stats.in_flight_async,
+        "dispatches_in_flight": stats.dispatches_in_flight,
+    });
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 async fn create_order(State(state): State<AppState>, Json(payload): Json<CreateOrderRequest>) -> impl IntoResponse {

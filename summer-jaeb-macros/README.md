@@ -62,6 +62,16 @@ async fn on_event_jitter(event: &MyEvent) -> HandlerResult {
 async fn on_event_fixed(event: &MyEvent) -> HandlerResult {
     Ok(())
 }
+
+// Retry only errors the predicate accepts; `Err(jaeb::non_retryable(e))` is never retried
+fn is_transient(err: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    err.downcast_ref::<std::io::Error>().is_some()
+}
+
+#[event_listener(retries = 3, retry_if = is_transient)]
+async fn on_event_guarded(event: &MyEvent) -> HandlerResult {
+    Ok(())
+}
 ```
 
 State extraction parameters must use:
@@ -78,8 +88,7 @@ State extraction parameters must use:
 - `retry_base_ms` / `retry_max_ms` require `retry_strategy`
 - `retry_strategy = "exponential"` and `"exponential_jitter"` require both `retry_base_ms` and `retry_max_ms`
 - `retry_strategy = "fixed"` requires `retry_base_ms`
-- all retry attributes require `retries = N`
-- retry attributes are only supported on async handlers
+- all retry attributes (including `retry_if`) require `retries = N`
 
 ## Intended usage
 

@@ -18,16 +18,21 @@ It provides:
 
 ## Installation
 
+`#[event_listener]` expands to code that names `jaeb` and `summer` directly, so add both next to
+`summer-jaeb`:
+
 ```toml
 [dependencies]
-summer-jaeb = "0.2"
+jaeb = "0.6"
+summer = "0.7"
+summer-jaeb = "0.6"
 ```
 
 Optional metrics support:
 
 ```toml
 [dependencies]
-summer-jaeb = { version = "0.2", features = ["metrics"] }
+summer-jaeb = { version = "0.6", features = ["metrics"] }
 ```
 
 ## Usage
@@ -40,7 +45,7 @@ use summer_jaeb::SummerJaeb;
 
 #[tokio::main]
 async fn main() {
-    App::new().add_plugin(SummerJaeb).run().await;
+    App::new().add_plugin(SummerJaeb::new()).run().await;
 }
 ```
 
@@ -50,7 +55,6 @@ Declare listeners with `#[event_listener]`:
 use jaeb::HandlerResult;
 use summer_jaeb::event_listener;
 
-#[derive(Clone)]
 struct OrderPlaced {
     order_id: u64,
 }
@@ -62,20 +66,29 @@ async fn on_order_placed(event: &OrderPlaced) -> HandlerResult {
 }
 ```
 
+Listeners are registered in `inventory` (link) order, so listeners with equal `order` have no defined relative
+order (as in Spring); give distinct `order` values when order matters.
+
 Configuration (`app.toml`):
 
 ```toml
 [jaeb]
-buffer_size = 512
 handler_timeout_secs = 5
 max_concurrent_async = 100
 shutdown_timeout_secs = 10
 ```
 
+If the `[jaeb]` section is missing, defaults are used. An invalid section (wrong types or
+unknown keys) panics at startup.
+
+The plugin registers a summer shutdown hook that calls `EventBus::shutdown()`, draining
+in-flight async listeners (bounded by `shutdown_timeout_secs`; a timeout is logged).
+
 ## Notes
 
 - `DeadLetter` listeners must be synchronous.
-- `#[event_listener]` requires an explicit return type (`-> HandlerResult`).
+- `#[event_listener]` requires an explicit return type (`-> HandlerResult`, or any alias of it).
+- `timeout_ms = N` sets a per-listener timeout (async listeners only).
 - Additional parameters use Summer extraction syntax:
   `Component(name): Component<Type>`.
 

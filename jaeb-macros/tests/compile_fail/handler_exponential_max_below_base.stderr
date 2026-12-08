@@ -1,0 +1,5 @@
+error: `retry_max_ms` must be >= `retry_base_ms` (otherwise every retry waits a flat `retry_max_ms`)
+ --> tests/compile_fail/handler_exponential_max_below_base.rs:8:77
+  |
+8 | #[handler(retries = 2, retry_strategy = "exponential", retry_base_ms = 500, retry_max_ms = 100)]
+  |                                                                             ^^^^^^^^^^^^

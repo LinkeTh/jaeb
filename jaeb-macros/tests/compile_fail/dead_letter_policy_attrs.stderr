@@ -1,0 +1,5 @@
+error: `dead_letter` is not supported on dead-letter handlers: they use a fixed subscription policy; only `name` is allowed
+ --> tests/compile_fail/dead_letter_policy_attrs.rs:5:23
+  |
+5 | #[dead_letter_handler(dead_letter = false)]
+  |                       ^^^^^^^^^^^

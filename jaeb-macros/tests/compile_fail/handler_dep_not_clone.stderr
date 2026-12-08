@@ -1,0 +1,11 @@
+error[E0277]: the trait bound `Db: Clone` is not satisfied
+ --> tests/compile_fail/handler_dep_not_clone.rs:7:31
+  |
+7 | fn on_e(_e: &E, Dep(_db): Dep<Db>) -> HandlerResult {
+  |                               ^^ the trait `Clone` is not implemented for `Db`
+  |
+help: consider annotating `Db` with `#[derive(Clone)]`
+  |
+4 + #[derive(Clone)]
+5 | struct Db;
+  |

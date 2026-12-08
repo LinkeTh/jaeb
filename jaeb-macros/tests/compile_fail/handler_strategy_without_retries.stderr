@@ -1,0 +1,5 @@
+error: retry strategy attributes have no effect without `retries`; add `retries = N` or remove retry-related attributes
+ --> tests/compile_fail/handler_strategy_without_retries.rs:8:11
+  |
+8 | #[handler(retry_strategy = "fixed", retry_base_ms = 100)]
+  |           ^^^^^^^^^^^^^^

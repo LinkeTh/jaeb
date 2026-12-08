@@ -38,10 +38,8 @@ impl DashboardState {
             KeyCode::PageUp => {
                 self.handler_scroll = self.handler_scroll.saturating_sub(1);
             }
-            KeyCode::PageDown => {
-                if self.handler_scroll + 1 < viz.handler_metrics.len() {
-                    self.handler_scroll += 1;
-                }
+            KeyCode::PageDown if self.handler_scroll + 1 < viz.handler_metrics.len() => {
+                self.handler_scroll += 1;
             }
             _ => {}
         }

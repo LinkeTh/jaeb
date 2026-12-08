@@ -1,6 +1,6 @@
 [package]
 name = "jaeb"
-version = "0.4.0"
+version = "0.6.0"
 edition = "2024"
 authors = ["linket <t.linke@pripares.com>"]
 description = "simple snapshot-driven event bus"
@@ -9,7 +9,8 @@ repository = "https://github.com/LinkeTh/jaeb"
 keywords = ["event-bus", "tokio", "async", "pubsub", "snapshot"]
 categories = ["asynchronous", "concurrency"]
 readme = "README.md"
-rust-version = "1.94"
+rust-version = "1.96"
+exclude = ["grafana.png", "visualizer.png", "AGENTS.md", ".github/", ".dockerignore"]
 
 [lib]
 path = "src/lib.rs"
@@ -18,67 +19,56 @@ path = "src/lib.rs"
 members = [
     ".",
     "jaeb-macros",
+    "jaeb-macro-support",
     "examples/jaeb-demo",
     "examples/summer-jaeb-demo",
     "examples/basic-pubsub",
-    "examples/sync-handler",
     "examples/closure-handlers",
     "examples/subscription-lifecycle",
-    "examples/fire-once",
     "examples/retry-strategies",
     "examples/dead-letters",
     "examples/panic-safety",
     "examples/middleware",
-    "examples/backpressure",
     "examples/graceful-shutdown",
     "examples/concurrency-limit",
     "examples/introspection",
     "examples/macro-handlers",
     "examples/jaeb-visualizer",
     "examples/axum-integration",
+    "examples/axum-integration-macros",
     "examples/observability-stack",
     "summer-jaeb-macros",
     "summer-jaeb",
 ]
 [dependencies]
-arc-swap = "1.7"
-jaeb-macros = { version = "0.3.0", path = "jaeb-macros", optional = true }
+arc-swap = "1.9"
+jaeb-macros = { version = "0.6.0", path = "jaeb-macros", optional = true }
 metrics = { version = "0.24", optional = true }
 tokio = { version = "1.51", features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-tracing = { version = "0.1", features = ["std", "log"], optional = true }
+tracing = { version = "0.1", features = ["std", "log"] }
 
 [features]
 default = []
 macros = ["dep:jaeb-macros"]
 metrics = ["dep:metrics"]
-test-utils = []
-trace = ["dep:tracing"]
+# Verbose instrumentation: span propagation into async tasks and trace-level events.
+trace = []
+
+[package.metadata.docs.rs]
+# Document feature-gated items too (the macros, metrics, trace).
+all-features = true
 
 [dev-dependencies]
-criterion = { version = "0.8", features = ["async_tokio"] }
 tokio = { version = "1.51", features = ["full", "test-util"] }
-async-trait = "0.1"
-eventbuzz = { version = "0.2", features = ["asynchronous"] }
-evno = "1.0.2"
-eventador = { version = "0.0.18", features = ["async"] }
-metrics-util = { version = "0.20.1", default-features = false, features = ["debugging"] }
-proptest = "1.9.0"
-tracing-test = "0.2"
+metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
+proptest = "1"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
-
-[[bench]]
-name = "throughput"
-harness = false
-
-[[bench]]
-name = "comparison"
-harness = false
-
-[[bench]]
-name = "evno_contention"
-harness = false
 
 [[test]]
 name = "macro_dep_handlers"
+required-features = ["macros"]
+
+[[test]]
+name = "macro_edge_cases"
 required-features = ["macros"]
