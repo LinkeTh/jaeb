@@ -5,56 +5,6 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-### Breaking Changes
-
-- `EventBusError::HandlerFailed` no longer repeats the handler's error in its `Display`
-  (`listener #N ('name') failed for <event> after <n> attempt(s)`); the error stays available as `source()` and the
-  `error` field, so error reporters (`anyhow`'s `{:#}`, `tracing`) no longer print it twice.
-- The `jaeb-testing` workspace crate is removed (it was unpublished and unused); see "Testing" in USAGE.md.
-
-### Fixed
-
-- `max_concurrent_async` above Tokio's `Semaphore::MAX_PERMITS` no longer panics in `build()`; it is clamped.
-- Calling `EventBusBuilder::deps` twice merges the containers instead of silently dropping the first; a type supplied
-  by both fails `build()` with `ConfigError::DuplicateDependency`.
-- `EventBusError::InvalidConfig` no longer returns its `ConfigError` from `source()` (it is already in the message).
-- A rejected subscribe (async `DeadLetter` listener) no longer uses up a listener id.
-- An empty listener name (`with_name("")`, or a handler whose `name()` is `Some("")`) means "no name", as in the macros.
-- `#[handler]`/`#[dead_letter_handler]` on a function like `_1st` reports a clear error instead of panicking.
-- Publishing `Arc<X>`/`Box<X>` with no listener logs the WARN `publish.no_listener` again on toolchains whose
-  `type_name` spelling differs (e.g. nightly); detection now matches the path segment, not the full prefix.
-- A listener with `max_retries = usize::MAX` no longer panics with an overflow when `handler.retry` is logged.
-- A very large `shutdown_timeout` no longer panics at shutdown; it behaves as unbounded.
-- `RetryStrategy::ExponentialWithJitter` with a huge `base`/`max` no longer overflows.
-- `#[handler]`, `#[dead_letter_handler]` and `#[event_listener]` on functions named `event` or `bus` compile.
-- `#[event_listener]` no longer clashes with user types named `Handler` or `Registrar`.
-- The USAGE.md "Testing" capture helper runs its listener first (`order = i32::MIN`), so a failing sync listener no
-  longer stops it and every published event is captured.
-- Examples: `axum-integration` and `axum-integration-macros` shut the bus down after the server stopped accepting
-  requests (it used to drain inside the shutdown signal, so requests arriving meanwhile got 503).
-- Examples: `macro-handlers` and `jaeb-demo` no longer sleep before `shutdown`, which already waits for async work.
-- Docs: corrected `retry_if` (timeouts arrive as `HandlerTimedOut`; panics never reach it), `EventBusError::Stopped`
-  (`stats` keeps working), the jitter source, `BusStats::total_subscriptions` (listeners only), unsubscribing
-  builder-registered handlers, and the summer-jaeb install instructions (`SummerJaeb::new()`, all three crates).
-
-### Changed
-
-- An exponential `RetryStrategy` with a zero `base` or `max < base` is rejected: `subscribe_with_policy` returns
-  `ConfigError::InvalidRetryStrategy`, and the macros report it at compile time.
-- MSRV is 1.96 (checked in CI).
-- `unsubscribe` of an id that is already gone no longer rebuilds the registry snapshot.
-- Docs: `max_concurrent_async` states that publishes from inside an async handler queue without bound.
-- Examples: `closure-handlers`, `retry-strategies`, `dead-letters` and `concurrency-limit` no longer sleep before
-  `shutdown`; `observability-stack` drops two unused dependencies.
-- Macro errors for `timeout_ms`/`dead_letter` on sync handlers and for policy attributes on dead-letter handlers point at
-  the offending attribute and name it; on error the original fn is still emitted, so direct calls to it add no errors.
-- `ConfigError::ZeroHandlerTimeout` message names both `handler_timeout` and `SubscriptionPolicy::timeout`.
-- Subscribe/unsubscribe keep a type's listeners sorted on insert instead of re-sorting on every change.
-- CI: compile-fail (trybuild) tests run in one job pinned to rustc 1.96.0 (skipped elsewhere via `JAEB_SKIP_TRYBUILD`),
-  which also checks the MSRV; `cargo test -p jaeb` runs with default and with all features.
-
 ## [0.6.0] - 2026-12-08
 
 ### Breaking Changes
@@ -87,8 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `middleware rejected <event>: <reason>`. Migration: `MiddlewareRejected(reason)` -> `MiddlewareRejected { reason, .. }`.
 
 - `EventBusError::HandlerFailed` displays one shape for every listener: `listener #N ('name') failed for <event> after <n>
-  attempt(s): <error>`, with the `('name')` part only when the listener has a name (was `handler 'name' failed ...` for
-  named listeners).
+  attempt(s)`, with the `('name')` part only when the listener has a name (was `handler 'name' failed ...: <error>` for
+  named listeners). The handler's error is no longer part of the message: it is the error's `source()` and its `error`
+  field, so error reporters (`anyhow`'s `{:#}`, `tracing`) no longer print it twice.
 - A handler timeout now fails with the public `HandlerTimedOut` error (was a plain message error); a panic with the public
   `HandlerPanicked`. Their `Display` text is unchanged.
 
@@ -159,6 +110,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- An exponential `RetryStrategy` with a zero `base` or `max < base` is rejected: `subscribe_with_policy` returns
+  `ConfigError::InvalidRetryStrategy`, and the macros report it at compile time.
+- MSRV is 1.96 (checked in CI).
+- `unsubscribe` of an id that is already gone no longer rebuilds the registry snapshot.
+- Docs: `max_concurrent_async` states that publishes from inside an async handler queue without bound.
+- Examples: `closure-handlers`, `retry-strategies`, `dead-letters` and `concurrency-limit` no longer sleep before
+  `shutdown`; `observability-stack` drops two unused dependencies.
+- Macro errors for `timeout_ms`/`dead_letter` on sync handlers and for policy attributes on dead-letter handlers point at
+  the offending attribute and name it; on error the original fn is still emitted, so direct calls to it add no errors.
+- `ConfigError::ZeroHandlerTimeout` message names both `handler_timeout` and `SubscriptionPolicy::timeout`.
+- Subscribe/unsubscribe keep a type's listeners sorted on insert instead of re-sorting on every change.
+- CI: compile-fail (trybuild) tests run in one job pinned to rustc 1.96.0 (skipped elsewhere via `JAEB_SKIP_TRYBUILD`),
+  which also checks the MSRV; `cargo test -p jaeb` runs with default and with all features.
 - A publish of `Arc<X>` / `Box<X>` that no listener hears logs `publish.no_listener` at WARN (was debug), with a hint that
   listeners subscribe the inner type. The README documents the variant shapes of `EventBusError` and `ConfigError`.
 
@@ -300,6 +264,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `max_concurrent_async` above Tokio's `Semaphore::MAX_PERMITS` no longer panics in `build()`; it is clamped.
+- Calling `EventBusBuilder::deps` twice merges the containers instead of silently dropping the first; a type supplied
+  by both fails `build()` with `ConfigError::DuplicateDependency`.
+- `EventBusError::InvalidConfig` no longer returns its `ConfigError` from `source()` (it is already in the message).
+- A rejected subscribe (async `DeadLetter` listener) no longer uses up a listener id.
+- An empty listener name (`with_name("")`, or a handler whose `name()` is `Some("")`) means "no name", as in the macros.
+- `#[handler]`/`#[dead_letter_handler]` on a function like `_1st` reports a clear error instead of panicking.
+- Publishing `Arc<X>`/`Box<X>` with no listener logs the WARN `publish.no_listener` again on toolchains whose
+  `type_name` spelling differs (e.g. nightly); detection now matches the path segment, not the full prefix.
+- A listener with `max_retries = usize::MAX` no longer panics with an overflow when `handler.retry` is logged.
+- A very large `shutdown_timeout` no longer panics at shutdown; it behaves as unbounded.
+- `RetryStrategy::ExponentialWithJitter` with a huge `base`/`max` no longer overflows.
+- `#[handler]`, `#[dead_letter_handler]` and `#[event_listener]` on functions named `event` or `bus` compile.
+- `#[event_listener]` no longer clashes with user types named `Handler` or `Registrar`.
+- The USAGE.md "Testing" capture helper runs its listener first (`order = i32::MIN`), so a failing sync listener no
+  longer stops it and every published event is captured.
+- Examples: `axum-integration` and `axum-integration-macros` shut the bus down after the server stopped accepting
+  requests (it used to drain inside the shutdown signal, so requests arriving meanwhile got 503).
+- Examples: `macro-handlers` and `jaeb-demo` no longer sleep before `shutdown`, which already waits for async work.
+- Docs: corrected `retry_if` (timeouts arrive as `HandlerTimedOut`; panics never reach it), `EventBusError::Stopped`
+  (`stats` keeps working), the jitter source, `BusStats::total_subscriptions` (listeners only), unsubscribing
+  builder-registered handlers, and the summer-jaeb install instructions (`SummerJaeb::new()`, all three crates).
 - `stats()` lists each event type's listeners in dispatch order, as documented (it listed them in registration order).
 
 - `#[handler]`, `#[dead_letter_handler]` and `#[event_listener]` accept any spelling of `HandlerResult`
