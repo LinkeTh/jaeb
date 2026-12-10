@@ -1,6 +1,6 @@
 [package]
 name = "jaeb"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 authors = ["linket <t.linke@pripares.com>"]
 description = "simple snapshot-driven event bus"
@@ -42,8 +42,8 @@ members = [
 ]
 [dependencies]
 arc-swap = "1.9"
-jaeb-macros = { version = "0.6.0", path = "jaeb-macros", optional = true }
-metrics = { version = "0.24", optional = true }
+jaeb-macros = { version = "0.7", path = "jaeb-macros", optional = true }
+metrics = { version = "0.25", optional = true }
 tokio = { version = "1.51", features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tracing = { version = "0.1", features = ["std", "log"] }
@@ -61,7 +61,7 @@ all-features = true
 
 [dev-dependencies]
 tokio = { version = "1.51", features = ["full", "test-util"] }
-metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
+metrics-util = { version = "0.21", default-features = false, features = ["debugging"] }
 proptest = "1"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 

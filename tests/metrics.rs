@@ -110,8 +110,48 @@ async fn listener_dispatch_records_histogram_values() {
     bus.shutdown().await.expect("shutdown");
 
     let snapshot = snapshotter.snapshot().into_vec();
-    let samples = histogram_samples(&snapshot, "eventbus.handler.duration", &[("event", type_name::<MetricEvent>())]);
+    let samples = histogram_samples(&snapshot, "eventbus.handler.duration_seconds", &[("event", type_name::<MetricEvent>())]);
     assert_eq!(samples, 4);
+    let (_, unit, desc, _) = snapshot
+        .iter()
+        .find(|(key, ..)| key.key().name() == "eventbus.handler.duration_seconds")
+        .expect("duration histogram");
+    assert_eq!(*unit, Some(metrics::Unit::Seconds), "described with a unit");
+    assert!(desc.is_some(), "described with help text");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropped_event_increments_dropped_counter() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    let bus = EventBus::builder().build().expect("valid config");
+    let gate = Arc::clone(&release);
+    let policy = bus.default_policy().with_max_concurrent(1).with_name("slow");
+    let _sub = bus
+        .subscribe_with_policy(
+            move |_event: MetricEvent, _bus: EventBus| {
+                let gate = Arc::clone(&gate);
+                async move {
+                    gate.notified().await;
+                    Ok(())
+                }
+            },
+            policy,
+        )
+        .expect("subscribe");
+
+    for _ in 0..3 {
+        bus.publish(MetricEvent).await.expect("publish");
+    }
+    release.notify_one();
+    bus.shutdown().await.expect("shutdown");
+
+    let snapshot = snapshotter.snapshot().into_vec();
+    let labels = [("event", type_name::<MetricEvent>()), ("handler", "slow")];
+    assert_eq!(counter_value(&snapshot, "eventbus.handler.dropped", &labels), 2);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -145,7 +185,7 @@ async fn retry_metrics_error_counter_tracks_terminal_failure() {
     assert_eq!(labelled, 1, "unnamed listener must get handler=\"listener #1\"");
     let samples = histogram_samples(
         &snapshot,
-        "eventbus.handler.duration",
+        "eventbus.handler.duration_seconds",
         &[("event", type_name::<RetryMetricEvent>()), ("handler", "listener #1")],
     );
     assert_eq!(samples, 3, "every attempt is timed with the same handler label");

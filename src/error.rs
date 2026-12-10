@@ -121,7 +121,7 @@ impl std::error::Error for HandlerTimedOut {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigError {
-    /// `max_concurrent_async` was set to zero.
+    /// `max_concurrent_async` or a policy's `max_concurrent` was set to zero.
     ZeroConcurrency,
     /// `handler_timeout` was set to zero, which would fail every async handler invocation.
     ZeroHandlerTimeout,
@@ -159,7 +159,10 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ZeroConcurrency => write!(f, "max_concurrent_async must be greater than zero"),
+            Self::ZeroConcurrency => write!(
+                f,
+                "concurrency limit (`max_concurrent_async` or `SubscriptionPolicy::max_concurrent`) must be greater than zero"
+            ),
             Self::ZeroHandlerTimeout => write!(
                 f,
                 "handler timeout (`handler_timeout` or `SubscriptionPolicy::timeout`) must be greater than zero"

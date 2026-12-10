@@ -207,6 +207,7 @@ where
             kind: ListenerKind::Async(typed_fn),
             subscription_policy,
             name,
+            limit: None,
             // Placeholder: `subscribe_internal` (the only caller) sets the real label after applying the policy name.
             #[cfg(feature = "metrics")]
             metrics_label: metrics::SharedString::const_str(""),
@@ -234,6 +235,7 @@ where
             kind: ListenerKind::Sync(typed_fn),
             subscription_policy,
             name,
+            limit: None,
             // Placeholder: `subscribe_internal` (the only caller) sets the real label after applying the policy name.
             #[cfg(feature = "metrics")]
             metrics_label: metrics::SharedString::const_str(""),

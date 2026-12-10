@@ -89,6 +89,7 @@ in-flight async listeners (bounded by `shutdown_timeout_secs`; a timeout is logg
 - `DeadLetter` listeners must be synchronous.
 - `#[event_listener]` requires an explicit return type (`-> HandlerResult`, or any alias of it).
 - `timeout_ms = N` sets a per-listener timeout (async listeners only).
+- `max_concurrent = N` drops events for an async listener while `N` invocations are queued or running.
 - Additional parameters use Summer extraction syntax:
   `Component(name): Component<Type>`.
 

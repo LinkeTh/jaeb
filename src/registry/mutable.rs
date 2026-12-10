@@ -140,10 +140,11 @@ impl MutableRegistry {
                 .iter()
                 .map(|l| {
                     let is_async = matches!(l.kind, ListenerKind::Async(_));
-                    // Report what applies: sync listeners ignore timeout and dead_letter; `name` is the effective one.
+                    // Report what applies: sync listeners ignore timeout, max_concurrent and dead_letter; `name` is the effective one.
                     let policy = SubscriptionPolicy {
                         name: l.name,
                         timeout: l.subscription_policy.timeout.filter(|_| is_async),
+                        max_concurrent: l.subscription_policy.max_concurrent.filter(|_| is_async),
                         dead_letter: l.subscription_policy.dead_letter && is_async,
                         ..l.subscription_policy
                     };

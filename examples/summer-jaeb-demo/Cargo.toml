@@ -7,7 +7,7 @@ publish = false
 [dependencies]
 summer-jaeb = { path = "../../summer-jaeb" }
 jaeb = { path = "../.." }
-summer = "0.7.1"
+summer = "0.7.2"
 summer-web = { version = "0.7", features = ["openapi", "openapi-scalar"] }
 serde = { version = "1", features = ["derive"] }
 schemars = "1"

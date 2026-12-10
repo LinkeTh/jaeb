@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-10
+
+### Breaking Changes
+
+- The handler duration histogram is renamed `eventbus.handler.duration` -> `eventbus.handler.duration_seconds`
+  (Prometheus: `eventbus_handler_duration_seconds`), so the name carries its unit. Migration: rename it in dashboards
+  and alerts (the observability-stack Grafana dashboard is updated). (#1)
+- The `metrics` feature uses the `metrics` 0.25 facade (was 0.24): install a recorder built on 0.25 (`metrics-exporter-prometheus` 0.19,
+  `metrics-util` 0.21).
+
+### Added
+
+- Every metric is described (help text and unit, via `describe_counter!`/`describe_histogram!`) when an `EventBus` is
+  built, so Prometheus gets `# HELP` lines. Install the recorder before building the bus. (#1)
+- `SubscriptionPolicy::max_concurrent` / `with_max_concurrent(n)` and the `max_concurrent = N` attribute on `#[handler]`
+  and `#[event_listener]`: a per-listener limit for async listeners that **drops** events while `n` invocations are
+  queued or running, instead of waiting like the bus-wide `max_concurrent_async`. A drop is logged as `handler.dropped`
+  (WARN) and counted in the new `eventbus.handler.dropped` metric; `publish` returns `Ok` and no dead letter is created.
+  Zero is rejected with `ConfigError::ZeroConcurrency`; the macros reject it, and the attribute on sync functions, at compile time. (#2)
+
 ## [0.6.0] - 2026-12-08
 
 ### Breaking Changes
@@ -22,7 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   aborted and `shutdown` returns `ShutdownTimeout`. Migration: `.shutdown_timeout(d)` for a longer deadline, or the new
   `.shutdown_timeout_unbounded()` for the old behaviour. summer-jaeb's `shutdown_timeout_secs` inherits the default.
 - A panicking middleware is reported as the new `EventBusError::MiddlewarePanicked { event_name, message }` instead of
-  `MiddlewareRejected { reason: "middleware panicked: .." }`, so a rejection always means a deliberate `Reject`. A `dead_letter.dropped` caused by a middleware panic logs at ERROR.
+  `MiddlewareRejected { reason: "middleware panicked: .." }`, so a rejection always means a deliberate `Reject`. A `dead_letter.dropped` caused by a
+  middleware panic logs at ERROR.
 
 - Handler metrics use one label key, `handler`, and every series has it: the listener's name, or `listener #N` when it has
   none. Before, `eventbus.handler.error` used `listener`, and unnamed listeners had no label at all.
@@ -49,8 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   settings to the listeners that need them (`#[handler(retries = N)]` or `bus.default_policy().with_max_retries(N)`).
 - A panicking handler (sync or async) is no longer retried, whatever its `max_retries`: a panic is a bug, not a
   transient fault. It still fails terminally (`HandlerFailed` for sync, a dead letter for async).
-- A handler struct that does not override `name()` is now named after its type without the module path
-  (`OrderAuditor`) instead of `None`, in `stats()`, logs, metrics and `DeadLetter::handler_name`. Plain `fn` items get
+- A handler struct that does not override `name()` is now named after its type without the module path (`OrderAuditor`) instead of `None`, in
+  `stats()`, logs, metrics and `DeadLetter::handler_name`. Plain `fn` items get
   their function name; closures stay unnamed. `#[handler(name = "")]` / `#[event_listener(name = "")]` still mean no name.
 
 - Global middleware (`add_middleware`, `add_sync_middleware`) no longer sees `DeadLetter` events, so an allow-list can no
@@ -135,8 +156,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tasks a handler spawns and awaits can), and says what happens when every handle is dropped without `shutdown`.
 
 - Docs (README): why async closures take `E, EventBus` by value and need `E: Clone`; `retry_if` also decides timeout retries (`HandlerTimedOut`);
-  an async `DeadLetter` listener through generic `subscribe` fails only at runtime; the compatible `metrics` version
-  (0.24) and what `eventbus.publish` counts; all `ConfigError`s; the annotated-closure form of builder typed middleware.
+  an async `DeadLetter` listener through generic `subscribe` fails only at runtime; the compatible `metrics` version (0.24) and what
+  `eventbus.publish` counts; all `ConfigError`s; the annotated-closure form of builder typed middleware.
 
 - `DeadLetter` is defined at the crate root, so its event name (stats keys, logs, metric labels) is `jaeb::DeadLetter`
   instead of `jaeb::types::DeadLetter`.
@@ -187,7 +208,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dead-letter handler failures now log as `handler.failed` (was `dead_letter_handler.failed`).
 - `max_concurrent_async` now applies backpressure: `publish` waits for a permit before spawning, and the permit is held for the whole
   task including retries. Publishes from inside an async handler do not wait (the spawned task waits instead), so a
-  handler's own follow-up publishes do not deadlock (publishes from tasks it spawns and awaits still can). The handler duration metric excludes permit wait and retry backoff.
+  handler's own follow-up publishes do not deadlock (publishes from tasks it spawns and awaits still can). The handler duration metric excludes permit
+  wait and retry backoff.
 - Concurrent publishers of the same event type no longer serialize behind each other's sync listeners (per-type sync lock removed).
   Listener order within one `publish` is unchanged.
 - summer-jaeb: the plugin now calls `EventBus::shutdown()` from a summer shutdown hook, draining async listeners;
@@ -208,8 +230,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `eventbus.handler.retry` counter (labels `event`, `handler`): one per retry, so failures that later succeed are visible
-  (`eventbus.handler.error` counts terminal failures only).
+- `eventbus.handler.retry` counter (labels `event`, `handler`): one per retry, so failures that later succeed are visible (`eventbus.handler.error`
+  counts terminal failures only).
 
 - A wait of more than 5 s for a `max_concurrent_async` permit logs a `publish.permit_wait` warning (with the listener and
   whether the wait was deferred into the listener's task), so a bus wedged by a handler awaiting a spawned task that
@@ -239,11 +261,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SubscriptionPolicy::name` / `with_name`: name a listener (e.g. a closure) for `stats()`, logs, metrics and
   `DeadLetter::handler_name`. Ignored in the builder's default policy.
 - `BusStats::global_middlewares` and `BusStats::typed_middlewares` (count per event type).
-- `trace` feature: trace-level `dispatch.start`, `dispatch.listener`, `handler.completed` and `middleware.rejected` events
-  (previously only subscribe/unsubscribe were traced).
+- `trace` feature: trace-level `dispatch.start`, `dispatch.listener`, `handler.completed` and `middleware.rejected` events (previously only
+  subscribe/unsubscribe were traced).
 - `EventBus::publish_detached(event)`: publish from a sync listener (or any non-async code inside a Tokio runtime) without
-  awaiting. The publish runs as a tracked task; an event accepted before `shutdown` is delivered before `shutdown` returns
-  (unless `shutdown_timeout` expires first). Detached publishes are not ordered relative to each other.
+  awaiting. The publish runs as a tracked task; an event accepted before `shutdown` is delivered before `shutdown` returns (unless `shutdown_timeout`
+  expires first). Detached publishes are not ordered relative to each other.
   Errors are logged as `publish_detached.failed`.
 - `EventBus::default_policy()` returns the bus-level default subscription policy.
 - Passing something that is not a handler to `subscribe*` now gets a readable compiler error, including the hint that async
@@ -293,8 +315,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mismatch at the return type.
 - Docs: `subscribe_with_policy` replaces the bus default policy; README/USAGE examples now start from
   `bus.default_policy()` so bus-wide settings such as `dead_letter` are kept.
-- A `#[handler]`/`#[event_listener]` with any policy attribute (e.g. only `order`) no longer drops the bus default policy
-  (e.g. default retries); unset attributes now keep `default_subscription_policy`.
+- A `#[handler]`/`#[event_listener]` with any policy attribute (e.g. only `order`) no longer drops the bus default policy (e.g. default retries);
+  unset attributes now keep `default_subscription_policy`.
 
 - Calling `EventBus::shutdown()` from inside an async listener no longer hangs (or aborts its own caller). It closes the bus,
   returns `Ok(())` at once and drains in a background task; a timeout there is logged as `bus.shutdown.failed`.
@@ -318,8 +340,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   always passed last); a second `&EventBus` parameter is now a clear compile error. Same fix for `#[event_listener]` with
   `Component` parameters.
 - `EventBusError::MissingDependency` now says that `Deps` matches exact types (`T` vs `Arc<T>`).
-- Docs: `SyncEventHandler` recommends `publish_detached` for follow-ups; a failing sync listener skips all later listeners
-  (not just sync ones); `subscribe` lists the real closure shapes and the `AsyncDeadLetterListener` error; event type names are `std::any::type_name` values.
+- Docs: `SyncEventHandler` recommends `publish_detached` for follow-ups; a failing sync listener skips all later listeners (not just sync ones);
+  `subscribe` lists the real closure shapes and the `AsyncDeadLetterListener` error; event type names are `std::any::type_name` values.
 - Unsubscribing a listener that owns a `SubscriptionGuard` no longer deadlocks: the old snapshot is dropped after the
   registry lock is released.
 - `Subscription` and `SubscriptionGuard` hold a weak bus reference, so a listener that stores its own subscription no
@@ -492,8 +514,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Hardened middleware dispatch against panics in global and typed middleware
-  (sync and async), converting panic conditions into
+- Hardened middleware dispatch against panics in global and typed middleware (sync and async), converting panic conditions into
   `EventBusError::MiddlewareRejected` instead of unwinding.
 - Stabilized timing-sensitive tests in `tests/snapshot.rs`,
   `tests/unsubscribe.rs`, `tests/retry.rs`, and `tests/shutdown.rs` by
@@ -754,8 +775,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Richer dead-letter context.** `DeadLetter` now carries the original event
-  payload (`event`), a failure timestamp (`failed_at`), and the listener name
-  (`listener_name`). Consumers can downcast `event` back to the original type.
+  payload (`event`), a failure timestamp (`failed_at`), and the listener name (`listener_name`). Consumers can downcast `event` back to the original
+  type.
 - **Named subscriptions.** `EventHandler` and `SyncEventHandler` gain an
   optional `fn name(&self) -> Option<&'static str>` default method. The name
   is threaded through to `DeadLetter`, tracing spans, and introspection.
@@ -860,8 +881,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed (summer-jaeb 0.1.2)
 
-- Removed redundant `#[must_use]` on internal `auto_listeners()` function
-  (clippy `double_must_use`).
+- Removed redundant `#[must_use]` on internal `auto_listeners()` function (clippy `double_must_use`).
 - Documented plugin startup panic behavior.
 
 ### Changed

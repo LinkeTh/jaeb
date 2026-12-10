@@ -138,7 +138,8 @@ impl EventBusBuilder {
     }
 
     /// Set the fallback subscription policy applied to new subscriptions (async
-    /// and sync) that do not specify an explicit policy: `order`, `dead_letter` and `timeout`.
+    /// and sync) that do not specify an explicit policy: `order`, `dead_letter`, `timeout` and
+    /// `max_concurrent` (each listener gets its own limit).
     ///
     /// Retries are per listener only: a policy that sets `max_retries`, `retry_strategy`
     /// or `retry_if` makes [`build`](Self::build) fail with
@@ -297,7 +298,7 @@ impl EventBusBuilder {
     ///
     /// # Errors
     ///
-    /// - [`EventBusError::InvalidConfig`] — `max_concurrent_async` is `0`
+    /// - [`EventBusError::InvalidConfig`] — `max_concurrent_async` (or the default policy's `max_concurrent`) is `0`
     ///   ([`ConfigError::ZeroConcurrency`]) or `handler_timeout` (or the default
     ///   policy's `timeout`) is zero ([`ConfigError::ZeroHandlerTimeout`]), or the default
     ///   policy sets retries ([`ConfigError::RetryInDefaultPolicy`]), or a type was
@@ -307,7 +308,7 @@ impl EventBusBuilder {
     /// - [`EventBusError::Stopped`] — should not occur during build, but
     ///   propagated from subscription calls for completeness.
     pub fn build(self) -> Result<EventBus, EventBusError> {
-        if self.config.max_concurrent_async == Some(0) {
+        if self.config.max_concurrent_async == Some(0) || self.config.default_policy.max_concurrent == Some(0) {
             return Err(ConfigError::ZeroConcurrency.into());
         }
         if self.config.handler_timeout == Some(Duration::ZERO) || self.config.default_policy.timeout == Some(Duration::ZERO) {

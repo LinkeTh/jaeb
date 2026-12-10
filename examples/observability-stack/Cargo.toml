@@ -12,9 +12,9 @@ jaeb = { path = "../..", features = ["metrics", "trace"] }
 tokio = { version = "1", features = ["full"] }
 
 # ── metrics (Prometheus pull endpoint) ───────────────────────────────────
-metrics = "0.24"
-metrics-exporter-prometheus = "0.18"
-metrics-util = "0.20"
+metrics = "0.25"
+metrics-exporter-prometheus = "0.19"
+metrics-util = "0.21"
 
 # ── tracing core ─────────────────────────────────────────────────────────
 tracing = { version = "0.1", features = ["std", "log"] }

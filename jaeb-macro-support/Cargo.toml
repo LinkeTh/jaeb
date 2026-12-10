@@ -1,6 +1,6 @@
 [package]
 name = "jaeb-macro-support"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 authors = ["linket <t.linke@pripares.com>"]
 description = "Shared attribute parsing and code generation for the jaeb proc-macro crates (internal)"
@@ -9,6 +9,6 @@ repository = "https://github.com/LinkeTh/jaeb"
 rust-version = "1.96"
 
 [dependencies]
-syn = { version = "2", features = ["full"] }
+syn = { version = "3", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"

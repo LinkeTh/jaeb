@@ -3,6 +3,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use tokio::sync::Semaphore;
+
 use crate::error::{ConfigError, EventBusError};
 use crate::handler::{IntoHandler, SyncEventHandler, SyncMode};
 use crate::middleware::{Middleware, SyncMiddleware, TypedMiddleware, TypedSyncMiddleware};
@@ -70,7 +72,8 @@ impl EventBus {
     /// # Errors
     ///
     /// Same as [`subscribe`](Self::subscribe), plus [`EventBusError::InvalidConfig`] with
-    /// [`ConfigError::ZeroHandlerTimeout`] if `policy.timeout` is zero, or
+    /// [`ConfigError::ZeroHandlerTimeout`] if `policy.timeout` is zero, [`ConfigError::ZeroConcurrency`]
+    /// if `policy.max_concurrent` is zero, or
     /// [`ConfigError::InvalidRetryStrategy`] for an exponential strategy with a zero `base` or `max < base`.
     pub fn subscribe_with_policy<E, H, M>(&self, handler: H, policy: SubscriptionPolicy) -> Result<Subscription, EventBusError>
     where
@@ -93,6 +96,9 @@ impl EventBus {
         if subscription_policy.timeout == Some(std::time::Duration::ZERO) {
             return Err(ConfigError::ZeroHandlerTimeout.into());
         }
+        if subscription_policy.max_concurrent == Some(0) {
+            return Err(ConfigError::ZeroConcurrency.into());
+        }
         if let Some(strategy) = subscription_policy.retry_strategy {
             validate_retry_strategy(strategy)?;
         }
@@ -101,6 +107,9 @@ impl EventBus {
         // Dead letters are delivered only to sync listeners; an async one would never run.
         if TypeId::of::<E>() == TypeId::of::<DeadLetter>() && matches!(listener.kind, ListenerKind::Async(_)) {
             return Err(ConfigError::AsyncDeadLetterListener.into());
+        }
+        if let (ListenerKind::Async(_), Some(max)) = (&listener.kind, subscription_policy.max_concurrent) {
+            listener.limit = Some(Arc::new(Semaphore::new(max.min(Semaphore::MAX_PERMITS))));
         }
         let id = self.next_listener_id();
         listener.id = id;

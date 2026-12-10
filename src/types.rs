@@ -192,6 +192,18 @@ pub struct SubscriptionPolicy {
     /// Only applies to async listeners (sync listeners run inline and cannot be
     /// cancelled), so it is ignored for sync listeners. `None` uses the bus setting.
     pub timeout: Option<Duration>,
+    /// Most invocations of this async listener that may be queued or running at once; an event that
+    /// arrives while the listener is full is **dropped** for this listener (other listeners still get it).
+    ///
+    /// A drop is not a failure: `publish` still returns `Ok`, no dead letter is created, and it is
+    /// logged as a `handler.dropped` warning (and counted in `eventbus.handler.dropped` with the
+    /// `metrics` feature); that is one warning per dropped event, so under sustained overload prefer the
+    /// counter. An invocation holds its slot across retries and while its dead letter is delivered. Unlike the bus-wide
+    /// [`max_concurrent_async`](crate::EventBusBuilder::max_concurrent_async), which makes `publish`
+    /// wait, this limit never waits. A listener waiting for a bus permit already holds its own slot.
+    ///
+    /// Only applies to async listeners; ignored for sync listeners. `None` (the default) is unlimited.
+    pub max_concurrent: Option<usize>,
     /// Listener name reported in [`BusStats`], logs, metrics and [`DeadLetter::handler_name`],
     /// overriding the handler's own [`name`](crate::EventHandler::name). Use it to name closures.
     ///
@@ -217,6 +229,7 @@ impl PartialEq for SubscriptionPolicy {
                 _ => false,
             }
             && self.timeout == other.timeout
+            && self.max_concurrent == other.max_concurrent
             && self.name == other.name
     }
 }
@@ -242,6 +255,7 @@ impl SubscriptionPolicy {
             dead_letter: true,
             retry_if: None,
             timeout: None,
+            max_concurrent: None,
             name: None,
         }
     }
@@ -301,6 +315,16 @@ impl SubscriptionPolicy {
         self
     }
 
+    /// Drop events for this async listener while `max` invocations are already queued or running
+    /// (builder-style); see [`max_concurrent`](Self::max_concurrent).
+    ///
+    /// Ignored for sync listeners. Zero is rejected at subscribe time with
+    /// [`ConfigError::ZeroConcurrency`](crate::ConfigError::ZeroConcurrency).
+    pub const fn with_max_concurrent(mut self, max: usize) -> Self {
+        self.max_concurrent = Some(max);
+        self
+    }
+
     /// Name the listener (builder-style), e.g. a closure handler that has no name of its own.
     ///
     /// ```
@@ -354,9 +378,9 @@ pub struct HandlerInfo {
     pub subscription_id: SubscriptionId,
     /// The listener's effective name (from `name()` or the policy override), if any.
     pub name: Option<&'static str>,
-    /// The listener's effective subscription policy (`order`, retries, `dead_letter`, `timeout`, `name`).
+    /// The listener's effective subscription policy (`order`, retries, `dead_letter`, `timeout`, `max_concurrent`, `name`).
     ///
-    /// `name` equals [`name`](Self::name). For a sync listener `timeout` is `None` and `dead_letter`
+    /// `name` equals [`name`](Self::name). For a sync listener `timeout` and `max_concurrent` are `None` and `dead_letter`
     /// is `false`, since those settings only apply to async listeners. For an async listener a
     /// `timeout` of `None` means the bus `handler_timeout` applies.
     pub policy: SubscriptionPolicy,

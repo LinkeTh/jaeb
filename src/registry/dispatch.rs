@@ -287,6 +287,23 @@ async fn spawn_async_listener(
     event_name: &'static str,
     dispatch_ctx: &DispatchContext<'_>,
 ) -> bool {
+    // Per-listener limit: never waits; a full listener drops the event (not a failure, no dead letter).
+    let listener_permit = match listener.limit.as_ref().map(|limit| Arc::clone(limit).try_acquire_owned()) {
+        Some(Err(_)) => {
+            warn!(
+                event = event_name,
+                listener_id = listener.id.as_u64(),
+                handler_name = listener.name,
+                max_concurrent = listener.subscription_policy.max_concurrent,
+                "handler.dropped"
+            );
+            #[cfg(feature = "metrics")]
+            counter!("eventbus.handler.dropped", "event" => event_name, "handler" => listener.metrics_label.clone()).increment(1);
+            return true;
+        }
+        Some(Ok(permit)) => Some(permit),
+        None => None,
+    };
     let bus = dispatch_ctx.bus.clone();
     // Backpressure: wait for a permit before spawning; the task holds it across all retries.
     // A publish awaited directly inside an async handler of this same bus already holds one of its permits, so
@@ -309,6 +326,7 @@ async fn spawn_async_listener(
     let listener = listener.clone();
 
     let task = IN_ASYNC_HANDLER.scope(bus.id(), async move {
+        let _listener_permit = listener_permit;
         let _permit = match deferred_limit {
             Some(limit) => match acquire_permit(limit, event_name, &listener, true).await {
                 Ok(permit) => Some(permit),

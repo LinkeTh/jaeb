@@ -92,6 +92,8 @@ Notes:
     - optional `retry_if` fn-pointer predicate (compared by address in `PartialEq`, keeps the policy `Copy`)
     - `dead_letter` toggle (async listeners only; ignored for sync)
     - optional `timeout` (async only; overrides bus `handler_timeout`; zero rejected at subscribe/build)
+    - optional `max_concurrent` (async only; per-listener semaphore, `try_acquire` before the bus permit: a full listener
+      drops the event with `handler.dropped` WARN + `eventbus.handler.dropped`, `publish` returns `Ok`, no dead letter; zero rejected as `ZeroConcurrency`)
     - optional `name` (overrides the handler's `name()`; stripped from the builder's default policy).
       `name()` defaults to the handler type's short name (`None` for closures and fn pointers).
 - Retries happen per listener invocation, for both sync and async listeners, and are configured per listener only:
@@ -102,7 +104,7 @@ Notes:
   `NonRetryable` before building the dead letter / `HandlerFailed`.
 - Dead letters are emitted after terminal **async** failure when enabled; sync failures propagate to the publisher instead.
 - One failing dead-letter listener does not stop the other dead-letter listeners.
-- Failures are always logged via `tracing` (`handler.failed`, `handler.retry`, `dead_letter.dropped`, `dead_letter.no_listener`).
+- Failures are always logged via `tracing` (`handler.failed`, `handler.retry`, `handler.dropped`, `dead_letter.dropped`, `dead_letter.no_listener`).
   `handler.failed` is WARN for a sync listener whose error `publish` returns and for a user `non_retryable` error (never for a panic), ERROR otherwise;
   the `trace` feature only adds span propagation and trace-level events.
 - Dead-letter delivery skips global middleware (only typed `DeadLetter` middleware applies), so allow-lists cannot drop failure records.
@@ -141,7 +143,7 @@ and `DeadLetterDescriptor` respectively. Registration happens through `EventBusB
       `<PascalCase>Handler` (`on_order` -> `OnOrderHandler`), which users register; no same-name const.
     - Generates `impl HandlerDescriptor` calling `bus.subscribe_with_policy` (policy starts from `bus.default_policy()`).
     - **Compile error** if applied to a function taking `&DeadLetter` — use `#[dead_letter_handler]` instead.
-    - Policy attributes: `retries`, `retry_strategy`, `retry_base_ms`, `retry_max_ms`, `retry_if`, `name`, `order` — allowed on both async and sync handlers; `dead_letter` and `timeout_ms` are async-only (compile error on sync functions).
+    - Policy attributes: `retries`, `retry_strategy`, `retry_base_ms`, `retry_max_ms`, `retry_if`, `name`, `order` — allowed on both async and sync handlers; `dead_letter`, `timeout_ms` and `max_concurrent` are async-only (compile error on sync functions).
     - Return type must be explicit; it is checked by the compiler (the generated call is spanned at the return type), not by spelling.
     - Retry strategy attributes and `retry_if` require `retries`; exponential/jitter require both `retry_base_ms` and `retry_max_ms`,
       with `0 < retry_base_ms <= retry_max_ms` (mirrors the runtime `ConfigError::InvalidRetryStrategy`).
@@ -162,9 +164,9 @@ The macro in `summer-jaeb-macros` must keep these guarantees:
 - Additional parameters must use `Component(name): Component<Type>` syntax.
 - Async functions map to `EventHandler`; sync functions map to `SyncEventHandler`.
 - Dead-letter listeners (`DeadLetter`) must be sync.
-- Policy attributes match `#[handler]`: `retries`, `retry_strategy`, `retry_base_ms`, `retry_max_ms`, `retry_if`, `name`, `order`, `dead_letter`, `timeout_ms`.
+- Policy attributes match `#[handler]`: `retries`, `retry_strategy`, `retry_base_ms`, `retry_max_ms`, `retry_if`, `name`, `order`, `dead_letter`, `timeout_ms`, `max_concurrent`.
 - Failure policy attrs are rejected for dead-letter listeners.
-- `dead_letter` and `timeout_ms` are rejected on sync (non-DeadLetter) listeners.
+- `dead_letter`, `timeout_ms` and `max_concurrent` are rejected on sync (non-DeadLetter) listeners.
 - Generated code must use absolute paths (`::jaeb`, `::summer`, `::summer_jaeb`) to avoid import fragility.
 
 ## Style and Conventions

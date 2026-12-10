@@ -235,11 +235,16 @@ graph LR
 - `shutdown_timeout(d)` bounds the drain: when it passes, async listener tasks still running are **aborted** mid-run
   (their side effects may be half done) and `shutdown` returns `ShutdownTimeout`; later `shutdown` calls report
   `ShutdownTimeout` again, so every caller learns that work was lost
-- `timeout` and `dead_letter` in a `SubscriptionPolicy` apply to **async** listeners only; a sync listener ignores them
-  (`#[handler]` rejects them at compile time), and `stats()` shows its effective policy (`timeout = None`,
+- `timeout`, `max_concurrent` and `dead_letter` in a `SubscriptionPolicy` apply to **async** listeners only; a sync listener ignores them
+  (`#[handler]` rejects them at compile time), and `stats()` shows its effective policy (`timeout = None`, `max_concurrent = None`,
   `dead_letter = false`, `policy.name` = the listener's name)
 - `handler_timeout(d)` applies to **async** listeners only (a timeout counts as a failed attempt); sync listeners are not timed out.
   `SubscriptionPolicy::with_timeout(d)` (`#[handler(timeout_ms = N)]`) overrides it per listener
+- `SubscriptionPolicy::with_max_concurrent(n)` (`#[handler(max_concurrent = N)]`) caps one **async** listener at `n`
+  queued or running invocations and **drops** events that arrive while it is full (logged as `handler.dropped`, counted in
+  `eventbus.handler.dropped`, one warning per drop; `publish` still returns `Ok` and no dead letter is created). A slot is
+  held across retries and while the invocation's dead letter is delivered. Use it for a listener where
+  losing an event beats piling up work (cache refresh, notifications); the bus-wide `max_concurrent_async` waits instead
 - a panic fails with `HandlerPanicked` and an async timeout with `HandlerTimedOut` (public error types): match a
   failure with `dead_letter.error.downcast_ref::<HandlerTimedOut>()`; `dead_letter.event_as::<E>()` recovers the event
 - `stats()` still works after `shutdown`, to inspect the final state; `stats.listeners_for::<E>()` lists one event
@@ -361,19 +366,25 @@ cargo run -p axum-integration
 Failures are always logged through `tracing` (no feature needed): `handler.failed` (warn for a sync listener, whose
 error `publish` returns to the caller, and for a deliberate `non_retryable` error; error for other async and dead-letter
 listener failures and for panics), `handler.retry` (warn),
+`handler.dropped` (warn, the listener was at its `max_concurrent` limit),
 `dead_letter.dropped` (warn, typed `DeadLetter` middleware rejected it), `dead_letter.no_listener` (debug).
 
-When `metrics` is enabled, JAEB records through the [`metrics`](https://docs.rs/metrics) **0.24** facade, so install a
-recorder built on `metrics` 0.24 (e.g. `metrics-exporter-prometheus` 0.18, or `metrics-util` 0.20's `DebuggingRecorder`
+When `metrics` is enabled, JAEB records through the [`metrics`](https://docs.rs/metrics) **0.25** facade, so install a
+recorder built on `metrics` 0.25 (e.g. `metrics-exporter-prometheus` 0.19, or `metrics-util` 0.21's `DebuggingRecorder`
 in tests); a recorder built on another `metrics` version silently receives nothing or fails with "multiple versions of
 crate `metrics`".
 
 - `eventbus.publish` (counter, labels: `event`): every accepted publish, including ones middleware then rejects and the
   bus's own `jaeb::DeadLetter` publishes
-- `eventbus.handler.duration` (histogram, labels: `event`, `handler`)
+- `eventbus.handler.duration_seconds` (histogram, labels: `event`, `handler`): one sample per attempt, in seconds
 - `eventbus.handler.error` (counter, labels: `event`, `handler`): terminal failures only
 - `eventbus.handler.retry` (counter, labels: `event`, `handler`): one per retry, so failures that later succeed show up
+- `eventbus.handler.dropped` (counter, labels: `event`, `handler`): events dropped by a listener's `max_concurrent` limit
 - `eventbus.dead_letter` (counter, labels: `event`, `handler`) — fires when a dead letter is created
+
+Every metric is described (help text and unit) when an `EventBus` is built, so install the recorder **before**
+building the bus to get Prometheus `# HELP` lines. With `PrometheusBuilder::with_recommended_naming(true)` counters gain
+a `_total` suffix; `duration_seconds` already ends in its unit and is not renamed.
 
 `handler` is always present: the listener's name, or `listener #N` for an unnamed listener, so every series of a metric
 has the same label set. Name listeners you subscribe at runtime (e.g. a closure per request behind a `SubscriptionGuard`):
@@ -393,6 +404,7 @@ Macro support includes:
 - `retry_if = path::to_fn` (a `fn(&(dyn Error + Send + Sync)) -> bool` retry predicate; requires `retries`)
 - `dead_letter` (async only; a compile error on sync functions)
 - `timeout_ms` (async only; overrides the bus `handler_timeout` for this listener)
+- `max_concurrent` (async only; drops events for this listener while that many invocations are queued or running)
 - `order` (lower runs first). With `#[event_listener]`, equal `order` values have no defined relative order (as in Spring),
   because registration follows `inventory` link order; give distinct values when order matters.
 - `name`
@@ -477,6 +489,7 @@ type is private. Policy attributes are supported:
 - `retry_if = path::to_fn` (a `fn(&(dyn Error + Send + Sync)) -> bool` retry predicate; requires `retries`)
 - `dead_letter` (async only; a compile error on sync functions)
 - `timeout_ms` (async only; overrides the bus `handler_timeout` for this listener)
+- `max_concurrent` (async only; drops events for this listener while that many invocations are queued or running)
 - `order` (lower runs first)
 - `name`
 

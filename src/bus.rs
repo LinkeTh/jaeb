@@ -124,6 +124,8 @@ impl EventBus {
     }
 
     pub(super) fn from_config(config: BusConfig) -> Self {
+        #[cfg(feature = "metrics")]
+        crate::metrics::describe();
         let tracker = Arc::new(AsyncTaskTracker::new());
         let inner = Arc::new(Inner {
             snapshot: ArcSwap::from_pointee(RegistrySnapshot::default()),

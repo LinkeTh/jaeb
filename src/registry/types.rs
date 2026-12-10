@@ -36,6 +36,8 @@ pub(crate) struct ListenerEntry {
     pub kind: ListenerKind,
     pub subscription_policy: SubscriptionPolicy,
     pub name: Option<&'static str>,
+    /// Per-listener `max_concurrent` slots (async listeners only); a full semaphore drops the event.
+    pub limit: Option<Arc<tokio::sync::Semaphore>>,
     /// `handler` metric label: the name, or `listener #N` when unnamed. Built once at subscribe time.
     #[cfg(feature = "metrics")]
     pub metrics_label: metrics::SharedString,

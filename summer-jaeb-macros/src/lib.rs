@@ -56,7 +56,8 @@ use validate::parse_state_params;
 ///
 /// Unset attributes keep the bus default policy. `order` follows Spring
 /// `@Order`: lower runs first (default 0). `timeout_ms = N` (async only)
-/// overrides the bus `handler_timeout` for this listener.
+/// overrides the bus `handler_timeout` for this listener. `max_concurrent = N`
+/// (async only) drops events for this listener while `N` invocations are queued or running.
 ///
 /// ```rust,ignore
 /// // Fixed delay

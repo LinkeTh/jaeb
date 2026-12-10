@@ -56,7 +56,8 @@ use validate::parse_dep_params;
 /// `@Order`: lower runs first (default 0). `retry_if = path::to_fn` names a
 /// `fn(&(dyn Error + Send + Sync)) -> bool` that decides per error whether to
 /// retry (requires `retries`). `timeout_ms = N` (async only) overrides the bus
-/// `handler_timeout` for this listener.
+/// `handler_timeout` for this listener. `max_concurrent = N` (async only) drops
+/// events for this listener while `N` invocations are queued or running.
 ///
 /// `retry_strategy` is one of `"fixed"` (needs `retry_base_ms`), `"exponential"`
 /// or `"exponential_jitter"` (both need `retry_base_ms` and `retry_max_ms`); all

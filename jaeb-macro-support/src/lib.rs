@@ -32,6 +32,8 @@ pub struct PolicyAttrs {
     pub dead_letter: Option<bool>,
     /// Per-attempt timeout in milliseconds (async listeners only), overriding the bus `handler_timeout`.
     pub timeout_ms: Option<u64>,
+    /// Per-listener concurrency limit (async listeners only); events arriving while full are dropped.
+    pub max_concurrent: Option<usize>,
     /// Spring `@Order` semantics: lower runs first.
     pub order: Option<i32>,
     /// Human-readable listener name. Defaults to the function name when unset.
@@ -92,6 +94,13 @@ impl Parse for PolicyAttrs {
                     });
                     set(&mut attrs.timeout_ms, &key, span, ms)?;
                 }
+                "max_concurrent" => {
+                    let max = int::<usize>(value).and_then(|max| match max {
+                        0 => Err(syn::Error::new_spanned(value, "`max_concurrent` must be greater than zero")),
+                        max => Ok(max),
+                    });
+                    set(&mut attrs.max_concurrent, &key, span, max)?;
+                }
                 "name" => set(&mut attrs.name, &key, span, string(value))?,
                 "retry_if" => {
                     let path = match value {
@@ -131,7 +140,7 @@ impl Parse for PolicyAttrs {
                     return Err(syn::Error::new_spanned(
                         &pair.path,
                         format!(
-                            "unknown attribute `{key}`, expected one of: retries, retry_strategy, retry_base_ms, retry_max_ms, retry_if, dead_letter, timeout_ms, order, name"
+                            "unknown attribute `{key}`, expected one of: retries, retry_strategy, retry_base_ms, retry_max_ms, retry_if, dead_letter, timeout_ms, max_concurrent, order, name"
                         ),
                     ));
                 }
@@ -228,12 +237,18 @@ impl PolicyAttrs {
         }
     }
 
-    /// Reject the async-only attributes (`timeout_ms`, `dead_letter`) on a sync listener.
+    /// Reject the async-only attributes (`timeout_ms`, `max_concurrent`, `dead_letter`) on a sync listener.
     pub fn reject_async_only_on_sync(&self) -> syn::Result<()> {
         if let Some(span) = self.span_of("timeout_ms") {
             return Err(syn::Error::new(
                 span,
                 "`timeout_ms` has no effect on sync handlers: they run inline and cannot be cancelled; remove `timeout_ms` (or make the handler async)",
+            ));
+        }
+        if let Some(span) = self.span_of("max_concurrent") {
+            return Err(syn::Error::new(
+                span,
+                "`max_concurrent` has no effect on sync handlers: they run inline, one per publish; remove `max_concurrent` (or make the handler async)",
             ));
         }
         if let Some(span) = self.span_of("dead_letter") {
@@ -288,6 +303,10 @@ impl PolicyAttrs {
 
         if let Some(ms) = self.timeout_ms {
             chain = quote! { #chain.with_timeout(::core::time::Duration::from_millis(#ms)) };
+        }
+
+        if let Some(max) = self.max_concurrent {
+            chain = quote! { #chain.with_max_concurrent(#max) };
         }
 
         if let Some(order) = self.order {
@@ -642,6 +661,15 @@ mod tests {
                 .contains("must be >= `retry_base_ms`")
         );
         assert!(parse_attrs(r#"retries = 1, retry_strategy = "exponential", retry_base_ms = 5, retry_max_ms = 5"#).is_ok());
+    }
+
+    #[test]
+    fn max_concurrent_parses_and_rejects_zero_and_sync() {
+        let attrs = parse_attrs("max_concurrent = 4").expect("should parse");
+        assert_eq!(attrs.max_concurrent, Some(4));
+        assert!(attrs.gen_subscription_policy().to_string().contains("with_max_concurrent (4usize)"));
+        assert!(attrs.reject_async_only_on_sync().is_err());
+        assert!(parse_err("max_concurrent = 0").contains("`max_concurrent` must be greater than zero"));
     }
 
     #[test]
