@@ -124,7 +124,7 @@ jobs:
             [ "$pkg" = jaeb ] || snapshot="public-api-$pkg.txt"
             cargo +"$NIGHTLY" public-api -p "$pkg" --all-features -ss > "$RUNNER_TEMP/$pkg.txt"
             if ! diff -u "$snapshot" "$RUNNER_TEMP/$pkg.txt"; then
-              echo "::error file=$snapshot::The public API of $pkg changed. If intended, regenerate the snapshot with: cargo +$NIGHTLY public-api -p $pkg --all-features -ss > $snapshot (see AGENTS.md), review the diff and commit it."
+              echo "::error file=$snapshot::The public API of $pkg changed. If intended, regenerate the snapshot with: cargo +$NIGHTLY public-api -p $pkg --all-features -ss > $snapshot (see CLAUDE.md), review the diff and commit it."
               status=1
             fi
           done

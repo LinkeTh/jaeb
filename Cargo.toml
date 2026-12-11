@@ -10,7 +10,7 @@ keywords = ["event-bus", "tokio", "async", "pubsub", "snapshot"]
 categories = ["asynchronous", "concurrency"]
 readme = "README.md"
 rust-version = "1.96"
-exclude = ["grafana.png", "visualizer.png", "AGENTS.md", ".github/", ".dockerignore", "design/", "public-api*.txt"]
+exclude = ["grafana.png", "visualizer.png", "CLAUDE.md", ".github/", ".dockerignore", "design/", "public-api*.txt"]
 
 [lib]
 path = "src/lib.rs"
