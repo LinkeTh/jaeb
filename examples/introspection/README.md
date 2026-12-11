@@ -12,7 +12,7 @@ cargo run -p introspection
 
 | Concept                        | Where                                                                                             |
 |--------------------------------|---------------------------------------------------------------------------------------------------|
-| `bus.stats()`                  | Returns a `BusStats` snapshot: subscription counts, event types, queue capacity, in-flight counts |
+| `bus.stats()`                  | Returns a `BusStats` snapshot: subscription counts, event types, in-flight counts |
 | `stats.subscriptions_by_event` | Per event type, its listeners in dispatch order: id, name, `policy`, `is_async`                   |
 | `handler.name()`               | Optional `&'static str` returned by the handler for identification                                |
 | `bus.is_running()`             | `true` while the bus is running                                                                   |

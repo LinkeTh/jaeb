@@ -145,7 +145,10 @@ async fn build_returns_missing_dependency_error() {
     let result = EventBus::builder().handler(RequiredDepDescriptor).build();
 
     match result {
-        Err(EventBusError::MissingDependency { type_name: name, .. }) => {
+        Err(EventBusError::InvalidConfig {
+            error: jaeb::ConfigError::MissingDependency { type_name: name, .. },
+            ..
+        }) => {
             assert!(name.contains("Missing"), "expected type name in error, got: {name}");
         }
         other => panic!("expected MissingDependency error, got: {other:?}"),

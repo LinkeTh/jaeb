@@ -1,6 +1,6 @@
 [package]
 name = "jaeb"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 authors = ["linket <t.linke@pripares.com>"]
 description = "simple snapshot-driven event bus"
@@ -10,7 +10,7 @@ keywords = ["event-bus", "tokio", "async", "pubsub", "snapshot"]
 categories = ["asynchronous", "concurrency"]
 readme = "README.md"
 rust-version = "1.96"
-exclude = ["grafana.png", "visualizer.png", "AGENTS.md", ".github/", ".dockerignore"]
+exclude = ["grafana.png", "visualizer.png", "AGENTS.md", ".github/", ".dockerignore", "design/", "public-api*.txt"]
 
 [lib]
 path = "src/lib.rs"
@@ -20,10 +20,9 @@ members = [
     ".",
     "jaeb-macros",
     "jaeb-macro-support",
-    "examples/jaeb-demo",
+    "jaeb-persistence",
     "examples/summer-jaeb-demo",
     "examples/basic-pubsub",
-    "examples/closure-handlers",
     "examples/subscription-lifecycle",
     "examples/retry-strategies",
     "examples/dead-letters",
@@ -32,28 +31,38 @@ members = [
     "examples/graceful-shutdown",
     "examples/concurrency-limit",
     "examples/introspection",
-    "examples/macro-handlers",
+    "examples/event-streams",
+    "examples/delayed-publish",
+    "examples/wildcard-listeners",
+    "examples/testing-recorder",
     "examples/jaeb-visualizer",
     "examples/axum-integration",
-    "examples/axum-integration-macros",
     "examples/observability-stack",
     "summer-jaeb-macros",
     "summer-jaeb",
 ]
 [dependencies]
 arc-swap = "1.9"
-jaeb-macros = { version = "0.7", path = "jaeb-macros", optional = true }
+jaeb-macros = { version = "0.8", path = "jaeb-macros", optional = true }
 metrics = { version = "0.25", optional = true }
+jaeb-persistence = { version = "0.8", path = "jaeb-persistence", optional = true }
 tokio = { version = "1.51", features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tracing = { version = "0.1", features = ["std", "log"] }
 
 [features]
 default = []
+# Deprecated: `#[handler]` / `#[dead_letter_handler]` (removed before 1.0; see USAGE.md#migrating-from-the-standalone-macros).
 macros = ["dep:jaeb-macros"]
 metrics = ["dep:metrics"]
+# `TransactionalEvents::commit_with(tx)` for any `DbTransaction` (implement it for your own transaction type).
+persistence = ["dep:jaeb-persistence"]
+# `DbTransaction` for `sqlx::Transaction` (sqlx 0.9).
+sqlx = ["persistence", "jaeb-persistence/sqlx"]
 # Verbose instrumentation: span propagation into async tasks and trace-level events.
 trace = []
+# `EventBus::record()`: a `Recorder` of published events for test assertions.
+testing = []
 
 [package.metadata.docs.rs]
 # Document feature-gated items too (the macros, metrics, trace).
@@ -64,6 +73,18 @@ tokio = { version = "1.51", features = ["full", "test-util"] }
 metrics-util = { version = "0.21", default-features = false, features = ["debugging"] }
 proptest = "1"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
+criterion = { version = "0.8", features = ["async_tokio"] }
+
+# Concurrency model tests (src/**/loom_tests.rs), only under `RUSTFLAGS="--cfg jaeb_loom"`; see src/sync.rs.
+[target.'cfg(jaeb_loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(jaeb_loom)"] }
+
+[[bench]]
+name = "bus"
+harness = false
 
 [[test]]
 name = "macro_dep_handlers"
@@ -72,3 +93,7 @@ required-features = ["macros"]
 [[test]]
 name = "macro_edge_cases"
 required-features = ["macros"]
+
+[[test]]
+name = "recorder"
+required-features = ["testing"]

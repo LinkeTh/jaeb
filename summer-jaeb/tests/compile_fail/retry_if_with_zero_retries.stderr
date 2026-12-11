@@ -1,0 +1,5 @@
+error: `retry_if` has no effect without `retries` > 0; set `retries = N` (N >= 1)
+  --> tests/compile_fail/retry_if_with_zero_retries.rs:13:31
+   |
+13 | #[event_listener(retries = 0, retry_if = never)]
+   |                               ^^^^^^^^

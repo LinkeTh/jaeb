@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use jaeb::{DeadLetter, EventBus, HandlerResult, MiddlewareDecision, RetryStrategy, SubscriptionPolicy, SyncMiddleware, TypedSyncMiddleware};
+use jaeb::{DeadLetter, EventBus, HandlerResult, MiddlewareDecision, RetryStrategy, SubscriptionPolicy, SyncMiddleware};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
@@ -40,8 +40,8 @@ struct Job;
 
 struct RejectDeadLetters;
 
-impl TypedSyncMiddleware<DeadLetter> for RejectDeadLetters {
-    fn process(&self, _event_name: &'static str, _event: &DeadLetter) -> MiddlewareDecision {
+impl SyncMiddleware<DeadLetter> for RejectDeadLetters {
+    fn process(&self, _event: &DeadLetter) -> MiddlewareDecision {
         MiddlewareDecision::Reject("no dead letters".into())
     }
 }
@@ -49,9 +49,9 @@ impl TypedSyncMiddleware<DeadLetter> for RejectDeadLetters {
 /// A global allow-list that only knows `Job`.
 struct AllowOnlyJob;
 
-impl SyncMiddleware for AllowOnlyJob {
-    fn process(&self, event_name: &'static str, _event: &(dyn std::any::Any + Send + Sync)) -> MiddlewareDecision {
-        if event_name == std::any::type_name::<Job>() {
+impl SyncMiddleware<jaeb::AnyEvent> for AllowOnlyJob {
+    fn process(&self, event: &jaeb::AnyEvent) -> MiddlewareDecision {
+        if event.name() == std::any::type_name::<Job>() {
             MiddlewareDecision::Continue
         } else {
             MiddlewareDecision::Reject("not allowed".into())
@@ -136,10 +136,34 @@ async fn async_panic_and_dead_letter_listener_failure_log_error() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn async_dead_letter_listener_failure_logs_error() {
+    let (captured, _guard) = capture();
+    let bus = EventBus::builder().build().expect("valid config");
+    let _ = bus
+        .subscribe_dead_letters(|_: DeadLetter, _: EventBus| async move { HandlerResult::Err("async dead-letter sink down".into()) })
+        .expect("subscribe dead letters");
+    let _ = bus
+        .subscribe::<Job, _, _>(|_: Job, _: EventBus| async move { HandlerResult::Err("boom".into()) })
+        .expect("subscribe");
+
+    bus.publish(Job).await.expect("publish");
+    bus.shutdown().await.expect("shutdown");
+
+    let captured = captured.lock().expect("lock captured");
+    let failed: Vec<_> = captured
+        .iter()
+        .filter(|(_, msg)| msg == "handler.failed")
+        .map(|(level, _)| *level)
+        .collect();
+    // The async listener, then the async dead-letter listener; its failure produces no further dead letter.
+    assert_eq!(failed, [Level::ERROR, Level::ERROR], "got {captured:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn rejected_dead_letter_logs_warning() {
     let (captured, _guard) = capture();
     let bus = EventBus::builder().build().expect("valid config");
-    let _ = bus.add_typed_sync_middleware::<DeadLetter, _>(RejectDeadLetters).expect("add middleware");
+    let _ = bus.add_middleware::<DeadLetter, _, _>(RejectDeadLetters).expect("add middleware");
     let _ = bus
         .subscribe::<Job, _, _>(|_: Job, _: EventBus| async move { HandlerResult::Err("boom".into()) })
         .expect("subscribe");
@@ -172,7 +196,7 @@ async fn publish_without_listener_logs_debug() {
 async fn global_middleware_does_not_drop_dead_letters() {
     let (captured, _guard) = capture();
     let bus = EventBus::builder().build().expect("valid config");
-    let _ = bus.add_sync_middleware(AllowOnlyJob).expect("add middleware");
+    let _ = bus.add_middleware(AllowOnlyJob).expect("add middleware");
     let received = Arc::new(Mutex::new(0usize));
     let counter = Arc::clone(&received);
     let _ = bus
@@ -264,24 +288,6 @@ async fn async_non_retryable_failure_logs_warn() {
         .map(|(level, _)| *level)
         .collect();
     assert_eq!(failed, [Level::WARN], "got {captured:?}");
-}
-
-// `Arc<Job>` is its own event type: a publish nobody hears must be loud when it is a wrapper.
-#[tokio::test(flavor = "current_thread")]
-async fn publishing_a_wrapper_type_without_listener_logs_warn() {
-    let (captured, _guard) = capture();
-    let bus = EventBus::builder().build().expect("valid config");
-    let _ = bus
-        .subscribe::<Job, _, _>(|_: &Job, _: &EventBus| -> HandlerResult { Ok(()) })
-        .expect("subscribe");
-
-    bus.publish(Arc::new(Job)).await.expect("publish of a wrapper is still Ok");
-
-    let captured = captured.lock().expect("lock captured");
-    assert!(
-        captured.iter().any(|(level, msg)| *level == Level::WARN && msg == "publish.no_listener"),
-        "expected warn-level publish.no_listener for Arc<Job>, got {captured:?}"
-    );
 }
 
 // `handler.retry` logs `retries_left`; computing it must not overflow at `max_retries = usize::MAX`.

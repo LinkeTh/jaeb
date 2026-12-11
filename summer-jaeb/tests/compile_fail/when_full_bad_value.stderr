@@ -1,0 +1,5 @@
+error: expected one of: "wait", "drop"
+ --> tests/compile_fail/when_full_bad_value.rs:9:50
+  |
+9 | #[event_listener(max_concurrent = 1, when_full = "block")]
+  |                                                  ^^^^^^^

@@ -44,8 +44,10 @@ async fn sync_non_retryable_fails_after_one_attempt_with_inner_error() {
 
     let err = bus.publish(Job).await.expect_err("sync failure propagates");
     match err {
-        EventBusError::HandlerFailed { attempts, error, .. } => {
-            assert_eq!(attempts, 1, "non-retryable error must not be retried");
+        EventBusError::HandlerFailed(failure) => {
+            assert_eq!(failure.attempts, 1, "non-retryable error must not be retried");
+            assert!(failure.permanent, "a non-retryable failure is permanent");
+            let error = &failure.error;
             assert!(error.downcast_ref::<Declined>().is_some(), "marker is unwrapped, got {error}");
         }
         other => panic!("expected HandlerFailed, got {other:?}"),
@@ -157,6 +159,6 @@ async fn panicking_retry_if_stops_retries_and_reports_failure() {
         .expect("subscribe");
 
     let err = bus.publish(Job).await.expect_err("failure is reported, not a panic");
-    assert!(matches!(err, EventBusError::HandlerFailed { attempts: 1, .. }), "got {err:?}");
+    assert!(matches!(err, EventBusError::HandlerFailed(ref f) if f.attempts == 1), "got {err:?}");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use jaeb::{DeadLetter, EventBus, EventBusError, EventHandler, HandlerResult, SyncEventHandler};
+use jaeb::{DeadLetter, EventBus, EventBusError, EventHandler, HandlerResult, SubscriptionPolicy, SyncEventHandler};
 use tokio::sync::Notify;
 
 // ── Event types ──────────────────────────────────────────────────────
@@ -78,13 +78,7 @@ async fn named_sync_handler_appears_in_handler_failed() {
 
     let err = bus.publish(Task("test".into())).await.expect_err("sync failure propagates");
     assert!(
-        matches!(
-            err,
-            EventBusError::HandlerFailed {
-                handler_name: Some("audit-logger"),
-                ..
-            }
-        ),
+        matches!(&err, EventBusError::HandlerFailed(failure) if failure.handler_name == Some("audit-logger")),
         "got {err:?}"
     );
     bus.shutdown().await.expect("shutdown");
@@ -121,13 +115,7 @@ async fn unnamed_handler_defaults_to_type_name() {
 
     let err = bus.publish(Task("test".into())).await.expect_err("sync failure propagates");
     assert!(
-        matches!(
-            err,
-            EventBusError::HandlerFailed {
-                handler_name: Some("UnnamedSyncHandler"),
-                ..
-            }
-        ),
+        matches!(&err, EventBusError::HandlerFailed(failure) if failure.handler_name == Some("UnnamedSyncHandler")),
         "got {err:?}"
     );
     bus.shutdown().await.expect("shutdown");
@@ -164,11 +152,10 @@ async fn subscription_guard_preserves_name() {
 #[tokio::test]
 async fn middleware_subscription_name_is_none() {
     use jaeb::{Middleware, MiddlewareDecision};
-    use std::any::Any;
 
     struct PassThrough;
-    impl Middleware for PassThrough {
-        async fn process(&self, _event_name: &str, _event: &(dyn Any + Send + Sync)) -> MiddlewareDecision {
+    impl Middleware<jaeb::AnyEvent> for PassThrough {
+        async fn process(&self, _event: &jaeb::AnyEvent) -> MiddlewareDecision {
             MiddlewareDecision::Continue
         }
     }
@@ -188,7 +175,7 @@ async fn policy_name_names_closure_listener() {
     let sub = bus
         .subscribe_with_policy(
             |_: &Unnamed, _: &EventBus| -> HandlerResult { Ok(()) },
-            bus.default_policy().with_name("closure-listener"),
+            SubscriptionPolicy::default().with_name("closure-listener"),
         )
         .expect("subscribe");
     assert_eq!(sub.name(), Some("closure-listener"));
@@ -198,23 +185,12 @@ async fn policy_name_names_closure_listener() {
 }
 
 #[tokio::test]
-async fn default_policy_name_is_ignored() {
-    let bus = EventBus::builder()
-        .default_subscription_policy(jaeb::SubscriptionPolicy::default().with_name("everyone"))
-        .build()
-        .expect("valid config");
-    assert_eq!(bus.default_policy().name, None);
-    let sub = bus.subscribe(|_: &Unnamed, _: &EventBus| -> HandlerResult { Ok(()) }).expect("subscribe");
-    assert_eq!(sub.name(), None);
-}
-
-#[tokio::test]
 async fn empty_name_means_no_name() {
     let bus = EventBus::builder().build().expect("valid config");
     let sub = bus
         .subscribe_with_policy(
             |_: &Unnamed, _: &EventBus| -> HandlerResult { Ok(()) },
-            bus.default_policy().with_name(""),
+            SubscriptionPolicy::default().with_name(""),
         )
         .expect("subscribe");
     assert_eq!(sub.name(), None);

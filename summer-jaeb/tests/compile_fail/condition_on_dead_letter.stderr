@@ -1,0 +1,5 @@
+error: `condition` is not supported on DeadLetter listeners: they use a fixed subscription policy; only `name` is allowed
+  --> tests/compile_fail/condition_on_dead_letter.rs:10:18
+   |
+10 | #[event_listener(condition = only_orders)]
+   |                  ^^^^^^^^^

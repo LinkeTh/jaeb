@@ -1,5 +1,5 @@
 //! retry_base_ms without retry_strategy should fail.
-
+#![allow(deprecated)]
 use jaeb::{HandlerResult, handler};
 
 #[derive(Clone)]

@@ -1,5 +1,5 @@
 //! Wrong return type should fail.
-
+#![allow(deprecated)]
 use jaeb::handler;
 
 #[derive(Clone)]

@@ -1,13 +1,9 @@
 //! Tests for the middleware / interceptor pipeline.
 
-use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use jaeb::{
-    EventBus, EventBusError, EventHandler, HandlerResult, Middleware, MiddlewareDecision, SyncEventHandler, SyncMiddleware, TypedMiddleware,
-    TypedSyncMiddleware,
-};
+use jaeb::{EventBus, EventBusError, EventHandler, HandlerResult, Middleware, MiddlewareDecision, SyncEventHandler, SyncMiddleware};
 
 #[derive(Clone)]
 struct Ping;
@@ -20,23 +16,23 @@ struct Pong;
 // ---------------------------------------------------------------------------
 
 struct AllowAll;
-impl SyncMiddleware for AllowAll {
-    fn process(&self, _name: &'static str, _event: &(dyn Any + Send + Sync)) -> MiddlewareDecision {
+impl SyncMiddleware<jaeb::AnyEvent> for AllowAll {
+    fn process(&self, _event: &jaeb::AnyEvent) -> MiddlewareDecision {
         MiddlewareDecision::Continue
     }
 }
 
 struct RejectAll(String);
-impl SyncMiddleware for RejectAll {
-    fn process(&self, _name: &'static str, _event: &(dyn Any + Send + Sync)) -> MiddlewareDecision {
+impl SyncMiddleware<jaeb::AnyEvent> for RejectAll {
+    fn process(&self, _event: &jaeb::AnyEvent) -> MiddlewareDecision {
         MiddlewareDecision::Reject(self.0.clone())
     }
 }
 
 struct NamedReject(&'static str, &'static str);
-impl SyncMiddleware for NamedReject {
-    fn process(&self, name: &'static str, _event: &(dyn Any + Send + Sync)) -> MiddlewareDecision {
-        if name == self.0 {
+impl SyncMiddleware<jaeb::AnyEvent> for NamedReject {
+    fn process(&self, event: &jaeb::AnyEvent) -> MiddlewareDecision {
+        if event.name() == self.0 {
             MiddlewareDecision::Reject(self.1.to_string())
         } else {
             MiddlewareDecision::Continue
@@ -67,8 +63,8 @@ struct OrderTracker {
     log: Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
 
-impl SyncMiddleware for OrderTracker {
-    fn process(&self, _name: &'static str, _event: &(dyn Any + Send + Sync)) -> MiddlewareDecision {
+impl SyncMiddleware<jaeb::AnyEvent> for OrderTracker {
+    fn process(&self, _event: &jaeb::AnyEvent) -> MiddlewareDecision {
         self.log.lock().unwrap().push(self.id);
         MiddlewareDecision::Continue
     }
@@ -79,8 +75,8 @@ struct AsyncOrderTracker {
     log: Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
 
-impl Middleware for AsyncOrderTracker {
-    async fn process(&self, _name: &'static str, _event: &(dyn Any + Send + Sync)) -> MiddlewareDecision {
+impl Middleware<jaeb::AnyEvent> for AsyncOrderTracker {
+    async fn process(&self, _event: &jaeb::AnyEvent) -> MiddlewareDecision {
         self.log.lock().unwrap().push(self.id);
         MiddlewareDecision::Continue
     }
@@ -88,8 +84,8 @@ impl Middleware for AsyncOrderTracker {
 
 struct TypedPingCounter(Arc<AtomicUsize>);
 
-impl TypedSyncMiddleware<Ping> for TypedPingCounter {
-    fn process(&self, _event_name: &'static str, _event: &Ping) -> MiddlewareDecision {
+impl SyncMiddleware<Ping> for TypedPingCounter {
+    fn process(&self, _event: &Ping) -> MiddlewareDecision {
         self.0.fetch_add(1, Ordering::SeqCst);
         MiddlewareDecision::Continue
     }
@@ -97,16 +93,16 @@ impl TypedSyncMiddleware<Ping> for TypedPingCounter {
 
 struct TypedSyncReject(&'static str);
 
-impl TypedSyncMiddleware<Ping> for TypedSyncReject {
-    fn process(&self, _event_name: &'static str, _event: &Ping) -> MiddlewareDecision {
+impl SyncMiddleware<Ping> for TypedSyncReject {
+    fn process(&self, _event: &Ping) -> MiddlewareDecision {
         MiddlewareDecision::Reject(self.0.to_string())
     }
 }
 
 struct TypedAsyncReject(&'static str);
 
-impl TypedMiddleware<Ping> for TypedAsyncReject {
-    async fn process(&self, _event_name: &'static str, _event: &Ping) -> MiddlewareDecision {
+impl Middleware<Ping> for TypedAsyncReject {
+    async fn process(&self, _event: &Ping) -> MiddlewareDecision {
         MiddlewareDecision::Reject(self.0.to_string())
     }
 }
@@ -116,8 +112,8 @@ struct TypedSyncOrderTracker {
     log: Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
 
-impl TypedSyncMiddleware<Ping> for TypedSyncOrderTracker {
-    fn process(&self, _event_name: &'static str, _event: &Ping) -> MiddlewareDecision {
+impl SyncMiddleware<Ping> for TypedSyncOrderTracker {
+    fn process(&self, _event: &Ping) -> MiddlewareDecision {
         self.log.lock().unwrap().push(self.id);
         MiddlewareDecision::Continue
     }
@@ -155,8 +151,8 @@ impl SyncEventHandler<jaeb::DeadLetter> for DeadLetterCounter {
     }
 }
 
-impl TypedMiddleware<Ping> for TypedAsyncOrderTracker {
-    async fn process(&self, _event_name: &'static str, _event: &Ping) -> MiddlewareDecision {
+impl Middleware<Ping> for TypedAsyncOrderTracker {
+    async fn process(&self, _event: &Ping) -> MiddlewareDecision {
         self.log.lock().unwrap().push(self.id);
         MiddlewareDecision::Continue
     }
@@ -171,7 +167,7 @@ async fn middleware_continues_handlers_fire() {
     let bus = EventBus::builder().build().expect("valid config");
     let count = Arc::new(AtomicUsize::new(0));
 
-    let _mw = bus.add_sync_middleware(AllowAll).expect("add middleware");
+    let _mw = bus.add_middleware(AllowAll).expect("add middleware");
     let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).expect("subscribe");
 
     bus.publish(Ping).await.expect("publish should succeed");
@@ -185,7 +181,7 @@ async fn middleware_rejects_handlers_do_not_fire() {
     let bus = EventBus::builder().build().expect("valid config");
     let count = Arc::new(AtomicUsize::new(0));
 
-    let _mw = bus.add_sync_middleware(RejectAll("blocked".into())).expect("add middleware");
+    let _mw = bus.add_middleware(RejectAll("blocked".into())).expect("add middleware");
     let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).expect("subscribe");
 
     let err = bus.publish(Ping).await.unwrap_err();
@@ -205,14 +201,14 @@ async fn middleware_ordering_fifo() {
     let count = Arc::new(AtomicUsize::new(0));
 
     let _mw1 = bus
-        .add_sync_middleware(OrderTracker {
+        .add_middleware(OrderTracker {
             id: "first",
             log: Arc::clone(&log),
         })
         .expect("add middleware 1");
 
     let _mw2 = bus
-        .add_sync_middleware(OrderTracker {
+        .add_middleware(OrderTracker {
             id: "second",
             log: Arc::clone(&log),
         })
@@ -233,7 +229,7 @@ async fn middleware_removal() {
     let bus = EventBus::builder().build().expect("valid config");
     let count = Arc::new(AtomicUsize::new(0));
 
-    let mw_sub = bus.add_sync_middleware(RejectAll("blocked".into())).expect("add middleware");
+    let mw_sub = bus.add_middleware(RejectAll("blocked".into())).expect("add middleware");
     let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).expect("subscribe");
 
     // Should be rejected.
@@ -260,8 +256,8 @@ async fn middleware_with_downcast() {
     struct IgnoredEvent;
 
     struct OnlyAllowImportant;
-    impl SyncMiddleware for OnlyAllowImportant {
-        fn process(&self, _name: &'static str, event: &(dyn Any + Send + Sync)) -> MiddlewareDecision {
+    impl SyncMiddleware<jaeb::AnyEvent> for OnlyAllowImportant {
+        fn process(&self, event: &jaeb::AnyEvent) -> MiddlewareDecision {
             if let Some(e) = event.downcast_ref::<ImportantEvent>()
                 && e.0 > 10
             {
@@ -272,7 +268,7 @@ async fn middleware_with_downcast() {
     }
 
     let bus = EventBus::builder().build().expect("valid config");
-    let _mw = bus.add_sync_middleware(OnlyAllowImportant).expect("add middleware");
+    let _mw = bus.add_middleware(OnlyAllowImportant).expect("add middleware");
 
     // ImportantEvent(5) should pass.
     bus.publish(ImportantEvent(5)).await.expect("low value should pass");
@@ -290,8 +286,8 @@ async fn middleware_with_downcast() {
 #[tokio::test]
 async fn async_middleware_works() {
     struct AsyncAllow;
-    impl Middleware for AsyncAllow {
-        async fn process(&self, _name: &'static str, _event: &(dyn Any + Send + Sync)) -> MiddlewareDecision {
+    impl Middleware<jaeb::AnyEvent> for AsyncAllow {
+        async fn process(&self, _event: &jaeb::AnyEvent) -> MiddlewareDecision {
             // Simulate async work
             tokio::task::yield_now().await;
             MiddlewareDecision::Continue
@@ -313,8 +309,8 @@ async fn async_middleware_works() {
 #[tokio::test]
 async fn async_middleware_rejects() {
     struct AsyncReject;
-    impl Middleware for AsyncReject {
-        async fn process(&self, _name: &'static str, _event: &(dyn Any + Send + Sync)) -> MiddlewareDecision {
+    impl Middleware<jaeb::AnyEvent> for AsyncReject {
+        async fn process(&self, _event: &jaeb::AnyEvent) -> MiddlewareDecision {
             MiddlewareDecision::Reject("async rejection".into())
         }
     }
@@ -336,7 +332,7 @@ async fn typed_middleware_runs_for_matching_event_only() {
     let pong_count = Arc::new(AtomicUsize::new(0));
 
     let _typed = bus
-        .add_typed_sync_middleware::<Ping, _>(TypedPingCounter(Arc::clone(&typed_hits)))
+        .add_middleware::<Ping, _, _>(TypedPingCounter(Arc::clone(&typed_hits)))
         .expect("add typed middleware");
 
     let _ping = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&ping_count))).expect("subscribe ping");
@@ -357,7 +353,7 @@ async fn typed_sync_middleware_rejects_before_handlers() {
     let count = Arc::new(AtomicUsize::new(0));
 
     let _typed = bus
-        .add_typed_sync_middleware::<Ping, _>(TypedSyncReject("typed sync reject"))
+        .add_middleware::<Ping, _, _>(TypedSyncReject("typed sync reject"))
         .expect("add typed middleware");
 
     let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).expect("subscribe");
@@ -375,7 +371,7 @@ async fn typed_async_middleware_rejects_before_handlers() {
     let count = Arc::new(AtomicUsize::new(0));
 
     let _typed = bus
-        .add_typed_middleware::<Ping, _>(TypedAsyncReject("typed async reject"))
+        .add_middleware::<Ping, _, _>(TypedAsyncReject("typed async reject"))
         .expect("add typed middleware");
 
     let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).expect("subscribe");
@@ -393,7 +389,7 @@ async fn typed_middleware_runs_after_global_middleware_in_order() {
     let log = Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
 
     let _global_sync = bus
-        .add_sync_middleware(OrderTracker {
+        .add_middleware(OrderTracker {
             id: "global-sync",
             log: Arc::clone(&log),
         })
@@ -407,14 +403,14 @@ async fn typed_middleware_runs_after_global_middleware_in_order() {
         .expect("add global async middleware");
 
     let _typed_sync = bus
-        .add_typed_sync_middleware::<Ping, _>(TypedSyncOrderTracker {
+        .add_middleware::<Ping, _, _>(TypedSyncOrderTracker {
             id: "typed-sync",
             log: Arc::clone(&log),
         })
         .expect("add typed sync middleware");
 
     let _typed_async = bus
-        .add_typed_middleware::<Ping, _>(TypedAsyncOrderTracker {
+        .add_middleware::<Ping, _, _>(TypedAsyncOrderTracker {
             id: "typed-async",
             log: Arc::clone(&log),
         })
@@ -441,14 +437,14 @@ async fn typed_middleware_ordering_fifo() {
     let log = Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
 
     let _typed_a = bus
-        .add_typed_sync_middleware::<Ping, _>(TypedSyncOrderTracker {
+        .add_middleware::<Ping, _, _>(TypedSyncOrderTracker {
             id: "typed-a",
             log: Arc::clone(&log),
         })
         .expect("add typed middleware a");
 
     let _typed_b = bus
-        .add_typed_sync_middleware::<Ping, _>(TypedSyncOrderTracker {
+        .add_middleware::<Ping, _, _>(TypedSyncOrderTracker {
             id: "typed-b",
             log: Arc::clone(&log),
         })
@@ -475,7 +471,7 @@ async fn typed_middleware_removal() {
     let count = Arc::new(AtomicUsize::new(0));
 
     let typed_sub = bus
-        .add_typed_sync_middleware::<Ping, _>(TypedSyncReject("typed blocked"))
+        .add_middleware::<Ping, _, _>(TypedSyncReject("typed blocked"))
         .expect("add typed middleware");
 
     let _sub = bus.subscribe::<Ping, _, _>(Counter(Arc::clone(&count))).expect("subscribe");
@@ -505,14 +501,14 @@ async fn sync_only_fast_path_preserves_pipeline_and_dead_letter() {
         .expect("subscribe dead letters");
 
     let _global_sync = bus
-        .add_sync_middleware(OrderTracker {
+        .add_middleware(OrderTracker {
             id: "global-sync",
             log: Arc::clone(&log),
         })
         .expect("add global sync middleware");
 
     let _typed_sync = bus
-        .add_typed_sync_middleware::<Ping, _>(TypedSyncOrderTracker {
+        .add_middleware::<Ping, _, _>(TypedSyncOrderTracker {
             id: "typed-sync",
             log: Arc::clone(&log),
         })
@@ -529,7 +525,7 @@ async fn sync_only_fast_path_preserves_pipeline_and_dead_letter() {
     let _failing = bus.subscribe::<Ping, _, _>(AlwaysFailPing).expect("subscribe failing handler");
 
     let err = bus.publish(Ping).await.expect_err("sync failure propagates");
-    assert!(matches!(err, EventBusError::HandlerFailed { .. }), "got {err:?}");
+    assert!(matches!(err, EventBusError::HandlerFailed(_)), "got {err:?}");
     bus.shutdown().await.expect("shutdown");
 
     let entries = log.lock().unwrap().clone();
@@ -550,7 +546,7 @@ async fn dead_letter_delivery_skips_global_middleware() {
         .expect("subscribe dead letters");
 
     let _mw = bus
-        .add_sync_middleware(OrderTracker {
+        .add_middleware(OrderTracker {
             id: "global-sync",
             log: Arc::clone(&log),
         })
@@ -568,8 +564,8 @@ async fn dead_letter_delivery_skips_global_middleware() {
 
 struct RejectDeadLetter;
 
-impl TypedSyncMiddleware<jaeb::DeadLetter> for RejectDeadLetter {
-    fn process(&self, _event_name: &'static str, _event: &jaeb::DeadLetter) -> MiddlewareDecision {
+impl SyncMiddleware<jaeb::DeadLetter> for RejectDeadLetter {
+    fn process(&self, _event: &jaeb::DeadLetter) -> MiddlewareDecision {
         MiddlewareDecision::Reject("no dead letters".into())
     }
 }
@@ -586,7 +582,7 @@ async fn global_middleware_cannot_reject_dead_letter_delivery() {
         .expect("subscribe dead letters");
 
     let _mw = bus
-        .add_sync_middleware(NamedReject(std::any::type_name::<jaeb::DeadLetter>(), "no dead letters"))
+        .add_middleware(NamedReject(std::any::type_name::<jaeb::DeadLetter>(), "no dead letters"))
         .expect("add global middleware");
 
     let _failing = bus.subscribe::<Ping, _, _>(AlwaysFailPingAsync).expect("subscribe failing handler");
@@ -609,7 +605,7 @@ async fn typed_middleware_can_reject_dead_letter_delivery() {
         .expect("subscribe dead letters");
 
     let _mw = bus
-        .add_typed_sync_middleware::<jaeb::DeadLetter, _>(RejectDeadLetter)
+        .add_middleware::<jaeb::DeadLetter, _, _>(RejectDeadLetter)
         .expect("add typed middleware");
 
     let _failing = bus.subscribe::<Ping, _, _>(AlwaysFailPingAsync).expect("subscribe failing handler");
@@ -630,8 +626,8 @@ async fn sync_closure_middleware_accepts_and_rejects() {
     let count = Arc::new(AtomicUsize::new(0));
     let _ = bus.subscribe(Counter(Arc::clone(&count))).expect("subscribe");
     let _ = bus
-        .add_sync_middleware(|event_name: &'static str, _event: &(dyn Any + Send + Sync)| {
-            if event_name.ends_with("Pong") {
+        .add_middleware(|event: &jaeb::AnyEvent| {
+            if event.name().ends_with("Pong") {
                 MiddlewareDecision::Reject("no pongs".into())
             } else {
                 MiddlewareDecision::Continue
@@ -664,7 +660,7 @@ async fn typed_sync_closure_middleware_accepts_and_rejects() {
         })
         .expect("subscribe");
     let _ = bus
-        .add_typed_sync_middleware::<Amount, _>(|_: &'static str, amount: &Amount| {
+        .add_middleware::<Amount, _, _>(|amount: &Amount| {
             if amount.0 > 0 {
                 MiddlewareDecision::Continue
             } else {
@@ -711,8 +707,8 @@ async fn builder_middleware_is_installed_before_handlers() {
             count: Arc::clone(&count),
             middlewares_at_register: Arc::clone(&at_register),
         })
-        .sync_middleware(NamedReject(std::any::type_name::<Pong>(), "no pongs"))
-        .typed_sync_middleware::<Ping, _>(|_: &'static str, _: &Ping| MiddlewareDecision::Continue)
+        .middleware(NamedReject(std::any::type_name::<Pong>(), "no pongs"))
+        .middleware::<Ping, _, _>(|_: &Ping| MiddlewareDecision::Continue)
         .build()
         .expect("build");
 
@@ -736,8 +732,8 @@ struct TypedAsyncOrder {
     log: Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
 
-impl TypedMiddleware<Ping> for TypedAsyncOrder {
-    async fn process(&self, _name: &'static str, _event: &Ping) -> MiddlewareDecision {
+impl Middleware<Ping> for TypedAsyncOrder {
+    async fn process(&self, _event: &Ping) -> MiddlewareDecision {
         self.log.lock().unwrap().push(self.id);
         MiddlewareDecision::Continue
     }
@@ -751,18 +747,18 @@ async fn builder_middleware_runs_in_registration_order_before_later_bus_middlewa
             id: "async",
             log: Arc::clone(&log),
         })
-        .sync_middleware(OrderTracker {
+        .middleware(OrderTracker {
             id: "sync",
             log: Arc::clone(&log),
         })
-        .typed_middleware::<Ping, _>(TypedAsyncOrder {
+        .middleware::<Ping, _, _>(TypedAsyncOrder {
             id: "typed-async",
             log: Arc::clone(&log),
         })
         .build()
         .expect("build");
     let _ = bus
-        .add_sync_middleware(OrderTracker {
+        .add_middleware(OrderTracker {
             id: "later",
             log: Arc::clone(&log),
         })
@@ -778,7 +774,7 @@ async fn builder_middleware_runs_in_registration_order_before_later_bus_middlewa
 async fn rejection_names_the_event() {
     let bus = EventBus::builder().build().expect("valid config");
     let _ = bus
-        .add_sync_middleware(|_: &'static str, _: &(dyn std::any::Any + Send + Sync)| MiddlewareDecision::Reject("closed".into()))
+        .add_middleware(|_: &jaeb::AnyEvent| MiddlewareDecision::Reject("closed".into()))
         .expect("add middleware");
 
     let err = bus.publish(Ping).await.expect_err("rejected");
@@ -788,5 +784,28 @@ async fn rejection_names_the_event() {
     assert_eq!(event_name, std::any::type_name::<Ping>());
     assert_eq!(reason, "closed");
     assert_eq!(err.to_string(), format!("middleware rejected {event_name}: closed"));
+    bus.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn async_global_middleware_sees_the_event_as_any_event() {
+    struct RejectPings;
+    impl Middleware<jaeb::AnyEvent> for RejectPings {
+        async fn process(&self, event: &jaeb::AnyEvent) -> MiddlewareDecision {
+            tokio::task::yield_now().await;
+            match event.downcast_ref::<Ping>() {
+                Some(_) => MiddlewareDecision::Reject(format!("{} rejected", event.name())),
+                _ => MiddlewareDecision::Continue,
+            }
+        }
+    }
+
+    let bus = EventBus::builder().middleware(RejectPings).build().expect("valid config");
+    bus.publish(Pong).await.expect("other types pass");
+    let err = bus.publish(Ping).await.expect_err("ping rejected");
+    assert!(
+        matches!(err, EventBusError::MiddlewareRejected { ref reason, .. } if *reason == format!("{} rejected", std::any::type_name::<Ping>())),
+        "got {err:?}"
+    );
     bus.shutdown().await.expect("shutdown");
 }

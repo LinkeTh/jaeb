@@ -72,7 +72,7 @@ async fn policy_timeout_overrides_bus_timeout() {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 Ok(())
             },
-            bus.default_policy().with_timeout(Duration::from_millis(10)),
+            SubscriptionPolicy::default().with_timeout(Duration::from_millis(10)),
         )
         .expect("subscribe slow handler");
 
@@ -126,7 +126,7 @@ async fn longer_policy_timeout_overrides_shorter_bus_timeout() {
                     }
                 }
             },
-            bus.default_policy().with_timeout(Duration::from_secs(1)),
+            SubscriptionPolicy::default().with_timeout(Duration::from_secs(1)),
         )
         .expect("subscribe slow handler");
 
@@ -146,21 +146,6 @@ async fn zero_policy_timeout_is_rejected() {
             SubscriptionPolicy::default().with_timeout(Duration::ZERO),
         )
         .expect_err("zero timeout must be rejected");
-    assert!(
-        matches!(
-            err,
-            jaeb::EventBusError::InvalidConfig {
-                error: jaeb::ConfigError::ZeroHandlerTimeout,
-                ..
-            }
-        ),
-        "got {err:?}"
-    );
-
-    let err = EventBus::builder()
-        .default_subscription_policy(SubscriptionPolicy::default().with_timeout(Duration::ZERO))
-        .build()
-        .expect_err("zero default-policy timeout must be rejected");
     assert!(
         matches!(
             err,

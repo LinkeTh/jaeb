@@ -3,10 +3,10 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::ext::IdentExt;
-use syn::{FnArg, Ident, ItemFn, Type, parse_quote};
+use syn::{Ident, ItemFn, Type};
 
 use crate::validate::DepParam;
-use jaeb_macro_support::{PolicyAttrs, extract_wrapper_inner_type};
+use jaeb_macro_support::{PolicyAttrs, borrow_wrapper_params};
 
 // ── Naming helpers ────────────────────────────────────────────────────────────
 
@@ -61,7 +61,7 @@ pub(crate) fn gen_handler_impl(
     event_ty: &Type,
     fn_ident: &Ident,
     dep_params: &[DepParam],
-    handler_name: Option<&str>,
+    attrs: &PolicyAttrs,
     bus_pos: Option<usize>,
 ) -> TokenStream2 {
     let args = dep_params
@@ -71,20 +71,25 @@ pub(crate) fn gen_handler_impl(
             quote! { ::jaeb::Dep(&self.#name) }
         })
         .collect();
-    jaeb_macro_support::gen_handler_impl(is_async, self_ty, event_ty, fn_ident, args, handler_name, bus_pos)
+    let handler_impl = jaeb_macro_support::gen_handler_impl(is_async, self_ty, event_ty, fn_ident, args, attrs, bus_pos);
+    // `::jaeb::Dep` is deprecated; the macro's own deprecation warning covers it.
+    quote! { #[allow(deprecated)] #handler_impl }
 }
 
 /// Rewrite each `Dep<T>` parameter of the re-emitted inner function to
 /// `::jaeb::Dep<&T>`, so the generated handler can pass its build-time value
 /// by reference instead of cloning it on every event.
 pub(crate) fn borrow_dep_params(func: &mut ItemFn) {
+    // `Dep` is deprecated with these macros, which already warn once at the attribute: the user's
+    // `Dep(db)` pattern gets an `allow`, and the rewritten type names the non-deprecated alias.
     for arg in func.sig.inputs.iter_mut().skip(1) {
-        if let FnArg::Typed(pat_ty) = arg
-            && let Some(inner) = extract_wrapper_inner_type(&pat_ty.ty, "Dep")
+        if let syn::FnArg::Typed(pat_ty) = arg
+            && jaeb_macro_support::extract_wrapper_inner_type(&pat_ty.ty, "Dep").is_some()
         {
-            *pat_ty.ty = parse_quote! { ::jaeb::Dep<&#inner> };
+            pat_ty.attrs.push(syn::parse_quote! { #[allow(deprecated)] });
         }
     }
+    borrow_wrapper_params(func, "Dep", quote! { ::jaeb::__MacroDep });
 }
 
 // ── HandlerDescriptor / DeadLetterDescriptor impls ───────────────────────────
@@ -99,7 +104,7 @@ pub(crate) fn gen_handler_descriptor_impl(
     dep_params: &[DepParam],
 ) -> TokenStream2 {
     let policy = attrs.gen_subscription_policy();
-    let subscribe_call = quote! { bus.subscribe_with_policy::<#event_ty, _, _>(handler, #policy) };
+    let subscribe_call = quote! { __jaeb_bus.subscribe_with_policy::<#event_ty, _, _>(__jaeb_handler, #policy) };
     gen_descriptor_impl(
         quote! { ::jaeb::HandlerDescriptor },
         quote! { register },
@@ -118,7 +123,7 @@ pub(crate) fn gen_dead_letter_descriptor_impl(handler_ident: &Ident, handler_ty:
         handler_ident,
         handler_ty,
         dep_params,
-        quote! { bus.subscribe_dead_letters(handler) },
+        quote! { __jaeb_bus.subscribe_dead_letters(__jaeb_handler) },
     )
 }
 
@@ -132,23 +137,17 @@ fn gen_descriptor_impl(
 ) -> TokenStream2 {
     let field_names: Vec<&Ident> = dep_params.iter().map(|dp| &dp.name).collect();
     let field_types: Vec<&Type> = dep_params.iter().map(|dp| &dp.inner_ty).collect();
-    let deps_param = if dep_params.is_empty() {
-        quote! { _deps }
-    } else {
-        quote! { deps }
-    };
-
     quote! {
         impl #descriptor_trait for #handler_ident {
             fn #method(
                 &self,
-                bus: &::jaeb::EventBus,
-                #deps_param: &::jaeb::Deps,
+                __jaeb_bus: &::jaeb::EventBus,
+                __jaeb_deps: &::jaeb::Deps,
             ) -> ::core::result::Result<::jaeb::Subscription, ::jaeb::EventBusError> {
-                // Fields are initialised inline: a `let` per dependency would let a binding
-                // named `bus`/`deps` shadow the parameters used below.
-                let handler = #handler_ty {
-                    #(#field_names: <#field_types as ::core::clone::Clone>::clone(deps.get_required::<#field_types>()?),)*
+                // `__jaeb_*` names: a plain `bus`/`deps`/`handler` would capture a user path
+                // spliced into `subscribe_call` (e.g. `retry_if = handler`).
+                let __jaeb_handler = #handler_ty {
+                    #(#field_names: <#field_types as ::core::clone::Clone>::clone(__jaeb_deps.get_required::<#field_types>()?),)*
                 };
                 #subscribe_call
             }

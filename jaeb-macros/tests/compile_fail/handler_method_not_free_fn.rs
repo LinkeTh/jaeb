@@ -1,5 +1,5 @@
 //! Handler on a method should fail.
-
+#![allow(deprecated)]
 use jaeb::{HandlerResult, handler};
 
 #[derive(Clone)]

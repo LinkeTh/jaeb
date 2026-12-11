@@ -151,9 +151,9 @@ async fn dead_letter_contains_correct_metadata() {
 
     let dl = &guard[0];
     assert!(
-        dl.event_name.contains("Alert"),
+        dl.event.name().contains("Alert"),
         "event_name should contain 'Alert', got: {}",
-        dl.event_name
+        dl.event.name()
     );
     assert_eq!(dl.subscription_id, expected_id);
     assert_eq!(dl.attempts, 1); // no retries → 1 attempt
@@ -263,8 +263,8 @@ async fn dead_letter_contains_original_event() {
     assert_eq!(guard.len(), 1);
 
     let dl = &guard[0];
-    let original = dl.event_as::<Alert>().expect("event_as recovers the Alert");
-    assert!(dl.event_as::<String>().is_none(), "event_as for another type is None");
+    let original = dl.event.downcast_ref::<Alert>().expect("event_as recovers the Alert");
+    assert!(dl.event.downcast_ref::<String>().is_none(), "event_as for another type is None");
     assert_eq!(original.0, "payload-check");
 }
 
@@ -410,16 +410,10 @@ async fn sync_handler_failure_is_returned_from_publish() {
         .expect("subscribe");
 
     let err = bus.publish(Alert("sync".into())).await.expect_err("sync failure must propagate");
-    let EventBusError::HandlerFailed {
-        subscription_id,
-        handler_name,
-        attempts,
-        ref error,
-        ..
-    } = err
-    else {
+    let EventBusError::HandlerFailed(ref failure) = err else {
         panic!("expected HandlerFailed, got {err:?}");
     };
+    let (subscription_id, handler_name, attempts, error) = (failure.subscription_id, failure.handler_name, failure.attempts, &failure.error);
     assert_eq!(subscription_id, sub.id());
     assert_eq!(handler_name, Some("named-sync-decline"));
     assert_eq!(attempts, 2);
@@ -454,7 +448,7 @@ async fn sync_failure_stops_later_ordered_sync_listeners() {
         .expect("subscribe follower");
 
     let err = bus.publish(Alert("stop".into())).await.expect_err("publish must fail");
-    assert!(matches!(err, EventBusError::HandlerFailed { .. }), "got {err:?}");
+    assert!(matches!(err, EventBusError::HandlerFailed(_)), "got {err:?}");
     assert_eq!(ran.load(Ordering::SeqCst), 0, "later-ordered listener must not run");
     bus.shutdown().await.expect("shutdown");
 }
@@ -480,59 +474,200 @@ async fn failing_dead_letter_listener_does_not_stop_others() {
     assert_eq!(seen.load(Ordering::SeqCst), 1);
 }
 
-struct AsyncDeadLetterHandler;
+// ── Async dead-letter listeners ──────────────────────────────────────
 
-impl EventHandler<DeadLetter> for AsyncDeadLetterHandler {
-    async fn handle(&self, _event: &DeadLetter, _bus: &EventBus) -> HandlerResult {
+struct AsyncDeadLetterCollector {
+    letters: Arc<Mutex<Vec<DeadLetter>>>,
+}
+
+impl EventHandler<DeadLetter> for AsyncDeadLetterCollector {
+    async fn handle(&self, event: &DeadLetter, _bus: &EventBus) -> HandlerResult {
+        tokio::task::yield_now().await;
+        self.letters.lock().expect("lock letters").push(event.clone());
         Ok(())
     }
 }
 
 #[tokio::test]
-async fn async_dead_letter_listener_is_rejected_and_bus_stays_usable() {
+async fn async_dead_letter_listener_receives_dead_letter() {
     let bus = EventBus::builder().build().expect("valid config");
-    let err = bus
-        .subscribe(AsyncDeadLetterHandler)
-        .expect_err("async DeadLetter listener must be rejected");
-    assert!(matches!(err, EventBusError::InvalidConfig { .. }), "got {err:?}");
+    let letters = Arc::new(Mutex::new(Vec::new()));
+    let _dl = bus
+        .subscribe_dead_letters(AsyncDeadLetterCollector {
+            letters: Arc::clone(&letters),
+        })
+        .expect("subscribe async dead-letter listener");
+    // An async closure takes the dead letter by value (`DeadLetter: Clone`).
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let _dl_closure = bus
+        .subscribe_dead_letters(move |dl: DeadLetter, _bus: EventBus| {
+            let tx = tx.clone();
+            async move {
+                tx.send(dl.event.name().to_string()).expect("receiver alive");
+                Ok(())
+            }
+        })
+        .expect("subscribe async dead-letter closure");
+    let _ = bus.subscribe(AlwaysFailAsync).expect("subscribe");
 
-    let _sub = bus
+    bus.publish(Alert("async-dl".into())).await.expect("publish");
+    bus.shutdown().await.expect("shutdown");
+
+    assert_eq!(
+        rx.recv().await.as_deref(),
+        Some(std::any::type_name::<Alert>()),
+        "async closure must get it too"
+    );
+    let letters = letters.lock().expect("lock letters");
+    assert_eq!(letters.len(), 1, "async dead-letter listener must get the dead letter");
+    assert_eq!(letters[0].event.downcast_ref::<Alert>(), Some(&Alert("async-dl".into())));
+}
+
+#[tokio::test]
+async fn sync_and_async_dead_letter_listeners_run_in_order() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let dl_policy = |order| SubscriptionPolicy::default().with_order(order).with_dead_letter(false);
+    for (order, label) in [(3, "async-3"), (1, "async-1")] {
+        let log = Arc::clone(&log);
+        let _ = bus
+            .subscribe_with_policy(
+                move |_: DeadLetter, _: EventBus| {
+                    let log = Arc::clone(&log);
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        log.lock().expect("lock log").push(label);
+                        Ok(())
+                    }
+                },
+                dl_policy(order),
+            )
+            .expect("subscribe async dl");
+    }
+    for (order, label) in [(2, "sync-2"), (0, "sync-0")] {
+        let log = Arc::clone(&log);
+        let _ = bus
+            .subscribe_with_policy(
+                move |_: &DeadLetter, _: &EventBus| -> HandlerResult {
+                    log.lock().expect("lock log").push(label);
+                    Ok(())
+                },
+                dl_policy(order),
+            )
+            .expect("subscribe sync dl");
+    }
+    let _ = bus.subscribe(AlwaysFailAsync).expect("subscribe");
+
+    bus.publish(Alert("order".into())).await.expect("publish");
+    bus.shutdown().await.expect("shutdown");
+
+    assert_eq!(*log.lock().expect("lock log"), ["sync-0", "async-1", "sync-2", "async-3"]);
+}
+
+#[tokio::test]
+async fn failing_async_dead_letter_listener_times_out_without_recursion() {
+    let bus = EventBus::builder()
+        .handler_timeout(Duration::from_millis(20))
+        .build()
+        .expect("valid config");
+    let slow_calls = Arc::new(AtomicUsize::new(0));
+    let slow_calls_clone = Arc::clone(&slow_calls);
+    let _ = bus
+        .subscribe_dead_letters(move |_: DeadLetter, _: EventBus| {
+            let calls = Arc::clone(&slow_calls_clone);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok(())
+            }
+        })
+        .expect("subscribe slow dl");
+    let failing_calls = Arc::new(AtomicUsize::new(0));
+    let failing_calls_clone = Arc::clone(&failing_calls);
+    let _ = bus
+        .subscribe_dead_letters(move |_: DeadLetter, _: EventBus| {
+            let calls = Arc::clone(&failing_calls_clone);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err("async dead-letter sink down".into())
+            }
+        })
+        .expect("subscribe failing dl");
+    let seen = Arc::new(AtomicUsize::new(0));
+    let _ = bus
         .subscribe_dead_letters(DeadLetterCounter {
-            seen: Arc::new(AtomicUsize::new(0)),
+            seen: Arc::clone(&seen),
             notify: Arc::new(Notify::new()),
         })
-        .expect("bus must stay usable after the rejected subscribe");
+        .expect("subscribe counter dl");
+    let _ = bus.subscribe(AlwaysFailAsync).expect("subscribe");
+
+    let result = tokio::time::timeout(Duration::from_secs(5), bus.publish_and_wait(Alert("timeout".into()))).await;
+    let err = result
+        .expect("dead-letter listener timeout must bound the wait")
+        .expect_err("listener fails");
+    assert!(matches!(err, EventBusError::AsyncHandlersFailed { .. }), "got {err:?}");
     bus.shutdown().await.expect("shutdown");
-}
 
-struct AsyncDeadLetterListener;
-
-impl EventHandler<DeadLetter> for AsyncDeadLetterListener {
-    async fn handle(&self, _event: &DeadLetter, _bus: &EventBus) -> HandlerResult {
-        Ok(())
-    }
+    assert_eq!(slow_calls.load(Ordering::SeqCst), 1, "timed-out dl listener runs once (no recursion)");
+    assert_eq!(failing_calls.load(Ordering::SeqCst), 1, "failing dl listener runs once (no recursion)");
+    assert_eq!(seen.load(Ordering::SeqCst), 1, "only the original failure becomes a dead letter");
 }
 
 #[tokio::test]
-async fn async_dead_letter_listener_via_subscribe_is_rejected() {
+async fn publish_and_wait_waits_for_async_dead_letter_listener() {
     let bus = EventBus::builder().build().expect("valid config");
-    let err = bus
-        .subscribe(AsyncDeadLetterListener)
-        .expect_err("async DeadLetter listener must be rejected");
-    assert!(
-        matches!(
-            err,
-            EventBusError::InvalidConfig {
-                error: jaeb::ConfigError::AsyncDeadLetterListener,
-                ..
+    let done = Arc::new(AtomicUsize::new(0));
+    let done_clone = Arc::clone(&done);
+    let _ = bus
+        .subscribe_dead_letters(move |_: DeadLetter, _: EventBus| {
+            let done = Arc::clone(&done_clone);
+            async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                done.fetch_add(1, Ordering::SeqCst);
+                Ok(())
             }
-        ),
-        "got {err:?}"
+        })
+        .expect("subscribe async dl");
+    let _ = bus.subscribe(AlwaysFailAsync).expect("subscribe");
+
+    let err = bus.publish_and_wait(Alert("wait".into())).await.expect_err("listener fails");
+    assert!(matches!(err, EventBusError::AsyncHandlersFailed { .. }), "got {err:?}");
+    assert_eq!(
+        done.load(Ordering::SeqCst),
+        1,
+        "publish_and_wait must return after the async dl listener finished"
     );
-    assert_eq!(bus.stats().total_subscriptions, 0, "nothing registered");
-    let next = bus.subscribe(|_: &u8, _: &EventBus| -> HandlerResult { Ok(()) }).expect("subscribe");
-    assert_eq!(next.id().to_string(), "listener #1", "a rejected subscribe must not use up an id");
     bus.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn shutdown_drains_in_progress_async_dead_letter_listener() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let started = Arc::new(Notify::new());
+    let started_clone = Arc::clone(&started);
+    let done = Arc::new(AtomicUsize::new(0));
+    let done_clone = Arc::clone(&done);
+    let _ = bus
+        .subscribe_dead_letters(move |_: DeadLetter, _: EventBus| {
+            let started = Arc::clone(&started_clone);
+            let done = Arc::clone(&done_clone);
+            async move {
+                started.notify_one();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                done.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .expect("subscribe async dl");
+    let _ = bus.subscribe(AlwaysFailAsync).expect("subscribe");
+
+    bus.publish(Alert("drain".into())).await.expect("publish");
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("async dl listener must start");
+    bus.shutdown().await.expect("shutdown");
+    assert_eq!(done.load(Ordering::SeqCst), 1, "shutdown must drain the in-progress async dl listener");
 }
 
 #[test]
@@ -594,4 +729,19 @@ async fn dead_letter_permanent_flag() {
 
     let no_retries = dead_letter_for(fast_retries(0), || Err("flaky".into())).await;
     assert!(!no_retries.permanent, "max_retries = 0 on a retryable error is not permanent");
+}
+
+#[tokio::test]
+async fn subscribe_with_policy_on_dead_letter_forces_dead_letter_off() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let _dl = bus
+        .subscribe_with_policy::<DeadLetter, _, _>(
+            |_: DeadLetter, _: EventBus| async { Ok(()) },
+            SubscriptionPolicy::default().with_order(-5).with_dead_letter(true),
+        )
+        .expect("subscribe dead-letter listener");
+    let stats = bus.stats();
+    let policy = stats.listeners_for::<DeadLetter>()[0].policy;
+    assert_eq!(policy.order, -5);
+    assert!(!policy.dead_letter, "a dead-letter listener never emits dead letters");
 }

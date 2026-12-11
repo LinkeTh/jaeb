@@ -16,7 +16,7 @@ For each annotated function, the macro generates:
 
 - a handler type implementing `jaeb::EventHandler<E>` (async) or
   `jaeb::SyncEventHandler<E>` (sync)
-- a registrar implementing `summer_jaeb::TypedListenerRegistrar`
+- a registrar implementing the hidden `summer_jaeb::_private::TypedListenerRegistrar`
 - an `inventory::submit!` entry discovered at plugin startup
 
 ## Supported forms
@@ -72,6 +72,17 @@ fn is_transient(err: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
 async fn on_event_guarded(event: &MyEvent) -> HandlerResult {
     Ok(())
 }
+
+// Skip events the condition rejects (like Spring's `@EventListener(condition = ..)`)
+fn is_urgent(event: &MyEvent) -> bool {
+    let _ = event; // inspect the event
+    true
+}
+
+#[event_listener(condition = is_urgent)]
+fn on_urgent(event: &MyEvent) -> HandlerResult {
+    Ok(())
+}
 ```
 
 State extraction parameters must use:
@@ -83,8 +94,7 @@ State extraction parameters must use:
 - target must be a free function (not a method)
 - first parameter must be `&EventType`
 - return type must be explicit (`-> HandlerResult`)
-- `DeadLetter` listeners must be synchronous
-- failure-policy attributes are rejected for `DeadLetter` listeners
+- failure-policy attributes and `condition` are rejected for `DeadLetter` listeners
 - `retry_base_ms` / `retry_max_ms` require `retry_strategy`
 - `retry_strategy = "exponential"` and `"exponential_jitter"` require both `retry_base_ms` and `retry_max_ms`
 - `retry_strategy = "fixed"` requires `retry_base_ms`

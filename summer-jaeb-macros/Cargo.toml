@@ -1,6 +1,6 @@
 [package]
 name = "summer-jaeb-macros"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 authors = ["linket <t.linke@pripares.com>"]
 description = "Proc macros for summer-jaeb event listener auto-registration"
@@ -16,4 +16,4 @@ proc-macro = true
 syn = { version = "3", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
-jaeb-macro-support = { version = "0.7", path = "../jaeb-macro-support" }
+jaeb-macro-support = { version = "0.8", path = "../jaeb-macro-support" }

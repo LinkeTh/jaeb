@@ -16,42 +16,48 @@ pub use crate::config::Config as JaebConfig;
 // Re-export the proc macro so users write `use summer_jaeb::event_listener;`
 pub use summer_jaeb_macros::event_listener;
 
+#[cfg(feature = "sqlx")]
+pub use jaeb::{CommitError, DbTransaction};
+
 // ── Auto-registration infrastructure ─────────────────────────────────────────
-
-/// Trait implemented by macro-generated registrar structs.
-///
-/// Each `#[event_listener]` invocation generates a type that implements this trait.
-/// The `SummerJaeb` plugin collects all implementations via `inventory` and calls
-/// `register()` during startup.
-///
-/// Uses `AppBuilder` directly because summer's `ComponentRegistry` trait is not
-/// dyn-compatible (it has generic methods like `get_component<T>()`).
-pub trait TypedListenerRegistrar: Send + Sync + 'static {
-    /// Subscribe this listener to the event bus, resolving any required state
-    /// from the application's component registry.
-    fn register(&self, bus: &EventBus, app: &AppBuilder);
-}
-
-// Collect `&'static dyn TypedListenerRegistrar` — matches summer-rs's own pattern
-// for `inventory::collect!(&'static dyn Plugin)`.
-inventory::collect!(&'static dyn TypedListenerRegistrar);
 
 /// Iterate all auto-registered listener registrars discovered via `inventory`.
 ///
 /// This is an internal helper used by `SummerJaeb::build()`. The double reference
 /// (`&'static dyn`) comes from how `inventory` stores and iterates trait objects.
-pub(crate) fn auto_listeners() -> impl Iterator<Item = &'static &'static dyn TypedListenerRegistrar> {
-    inventory::iter::<&'static dyn TypedListenerRegistrar>.into_iter()
+pub(crate) fn auto_listeners() -> impl Iterator<Item = &'static &'static dyn _private::TypedListenerRegistrar> {
+    inventory::iter::<&'static dyn _private::TypedListenerRegistrar>.into_iter()
 }
 
-/// Re-exports used by macro-generated code.
+/// Items used by macro-generated code.
 ///
 /// This module is **not** part of the public API — it exists solely so that
-/// `#[event_listener]` expansion can reference `inventory` without requiring
-/// downstream crates to add it as a direct dependency.
+/// `#[event_listener]` expansion can reference `inventory` and the registrar trait without requiring
+/// downstream crates to add `inventory` as a direct dependency.
 #[doc(hidden)]
 pub mod _private {
     pub use inventory;
+
+    use jaeb::EventBus;
+    use summer::app::AppBuilder;
+
+    /// Trait implemented by macro-generated registrar structs.
+    ///
+    /// Each `#[event_listener]` invocation generates a type that implements this trait.
+    /// The `SummerJaeb` plugin collects all implementations via `inventory` and calls
+    /// `register()` during startup.
+    ///
+    /// Uses `AppBuilder` directly because summer's `ComponentRegistry` trait is not
+    /// dyn-compatible (it has generic methods like `get_component<T>()`).
+    pub trait TypedListenerRegistrar: Send + Sync + 'static {
+        /// Subscribe this listener to the event bus, resolving any required state
+        /// from the application's component registry.
+        fn register(&self, bus: &EventBus, app: &AppBuilder);
+    }
+
+    // Collect `&'static dyn TypedListenerRegistrar` — matches summer-rs's own pattern
+    // for `inventory::collect!(&'static dyn Plugin)`.
+    inventory::collect!(&'static dyn TypedListenerRegistrar);
 }
 
 // ── Plugin ───────────────────────────────────────────────────────────────────
@@ -86,7 +92,7 @@ pub mod _private {
 /// # Shutdown
 ///
 /// The plugin registers a summer shutdown hook that calls [`EventBus::shutdown()`],
-/// draining in-flight handlers (bounded by `shutdown_timeout_secs`, 30 s by default).
+/// draining in-flight handlers (bounded by `shutdown_timeout_ms`, 30 s by default).
 /// A shutdown timeout is logged as an error and does not abort other shutdown hooks.
 /// Calling `shutdown()` manually beforehand is harmless (it is idempotent).
 ///
@@ -101,11 +107,11 @@ pub mod _private {
 /// ```toml
 /// # Cargo.toml
 /// [dependencies]
-/// jaeb = "0.6"
+/// jaeb = "0.8"
 /// summer = "0.7"
-/// summer-jaeb = "0.6"
+/// summer-jaeb = "0.8"
 /// # Optional: enable handler timing metrics
-/// # summer-jaeb = { version = "0.6", features = ["metrics"] }
+/// # summer-jaeb = { version = "0.8", features = ["metrics"] }
 /// ```
 ///
 /// ```rust,ignore
@@ -124,9 +130,10 @@ pub mod _private {
 /// Configuration (`app.toml`):
 /// ```toml
 /// [jaeb]
-/// handler_timeout_secs = 5
+/// handler_timeout_ms = 5000
 /// max_concurrent_async = 100
-/// shutdown_timeout_secs = 10
+/// shutdown_timeout_ms = 10000
+/// publish_permit_timeout_ms = 500
 /// ```
 ///
 /// If the `[jaeb]` section is missing, builder defaults are used. An invalid
@@ -186,14 +193,17 @@ impl Plugin for SummerJaeb {
 
         let mut builder = EventBus::builder();
 
-        if let Some(secs) = config.handler_timeout_secs {
-            builder = builder.handler_timeout(Duration::from_secs(secs));
+        if let Some(ms) = config.handler_timeout_ms {
+            builder = builder.handler_timeout(Duration::from_millis(ms));
         }
         if let Some(max) = config.max_concurrent_async {
             builder = builder.max_concurrent_async(max);
         }
-        if let Some(secs) = config.shutdown_timeout_secs {
-            builder = builder.shutdown_timeout(Duration::from_secs(secs));
+        if let Some(ms) = config.shutdown_timeout_ms {
+            builder = builder.shutdown_timeout(Duration::from_millis(ms));
+        }
+        if let Some(ms) = config.publish_permit_timeout_ms {
+            builder = builder.publish_permit_timeout(Duration::from_millis(ms));
         }
 
         let bus = match builder.build() {

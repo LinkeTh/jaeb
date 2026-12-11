@@ -1,5 +1,5 @@
 //! Non-Dep extra parameter should fail.
-
+#![allow(deprecated)]
 use jaeb::{HandlerResult, handler};
 
 #[derive(Clone)]

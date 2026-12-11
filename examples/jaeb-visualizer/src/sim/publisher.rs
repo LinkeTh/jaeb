@@ -99,7 +99,7 @@ async fn publish_event(bus: &EventBus, event_type_idx: usize, seq: u64, tx: &mps
 
     match res {
         // A failing sync listener still means the event was published (and was reported by the handler).
-        Ok(()) | Err(jaeb::EventBusError::HandlerFailed { .. }) => {
+        Ok(()) | Err(jaeb::EventBusError::HandlerFailed(_)) => {
             let _ = tx.send(SimEvent::Published {
                 event_type_idx,
                 seq,

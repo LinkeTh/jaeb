@@ -31,10 +31,10 @@ fn guard_drop_outside_runtime_unsubscribes() {
         })
         .expect("subscribe")
         .into_guard();
-    assert_eq!(bus.stats().total_subscriptions, 1);
+    assert_eq!(bus.stats().total_subscriptions(), 1);
 
     drop(guard);
-    assert_eq!(bus.stats().total_subscriptions, 0, "guard drop must unsubscribe without a runtime");
+    assert_eq!(bus.stats().total_subscriptions(), 0, "guard drop must unsubscribe without a runtime");
 }
 
 /// Dropping a `SubscriptionGuard` unsubscribes the listener.
@@ -157,7 +157,7 @@ fn unsubscribing_listener_that_owns_a_guard_does_not_deadlock() {
         .expect("subscribe B")
         .into_guard();
     let sub_a = bus.subscribe(OwnsGuard { _guard: guard_b }).expect("subscribe A");
-    assert_eq!(bus.stats().total_subscriptions, 2);
+    assert_eq!(bus.stats().total_subscriptions(), 2);
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -167,5 +167,5 @@ fn unsubscribing_listener_that_owns_a_guard_does_not_deadlock() {
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("unsubscribe must not deadlock when the dropped listener owns a SubscriptionGuard");
     assert!(removed.expect("unsubscribe A"), "A must be removed");
-    assert_eq!(bus.stats().total_subscriptions, 0, "A's guard must have unsubscribed B");
+    assert_eq!(bus.stats().total_subscriptions(), 0, "A's guard must have unsubscribed B");
 }

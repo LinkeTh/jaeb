@@ -1,6 +1,6 @@
 [package]
 name = "jaeb-macro-support"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 authors = ["linket <t.linke@pripares.com>"]
 description = "Shared attribute parsing and code generation for the jaeb proc-macro crates (internal)"

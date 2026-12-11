@@ -1,5 +1,5 @@
 //! Missing event parameter should fail.
-
+#![allow(deprecated)]
 use jaeb::{HandlerResult, handler};
 
 #[handler]

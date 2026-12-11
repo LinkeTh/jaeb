@@ -155,7 +155,7 @@ struct DeadLetterLogger;
 impl SyncEventHandler<DeadLetter> for DeadLetterLogger {
     fn handle(&self, dl: &DeadLetter, _bus: &EventBus) -> HandlerResult {
         warn!(
-            event = dl.event_name,
+            event = dl.event.name(),
             subscription_id = dl.subscription_id.as_u64(),
             attempts = dl.attempts,
             error = %dl.error,
@@ -261,8 +261,8 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
 async fn stats(State(state): State<AppState>) -> impl IntoResponse {
     let stats = state.bus.stats();
     let body = serde_json::json!({
-        "total_subscriptions": stats.total_subscriptions,
-        "registered_event_types": stats.registered_event_types,
+        "total_subscriptions": stats.total_subscriptions(),
+        "registered_event_types": stats.subscriptions_by_event.keys().collect::<Vec<_>>(),
         "in_flight_async": stats.in_flight_async,
         "dispatches_in_flight": stats.dispatches_in_flight,
     });

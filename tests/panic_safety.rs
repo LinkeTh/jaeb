@@ -57,9 +57,11 @@ async fn panicking_handler_does_not_crash_bus() {
 
     // The panic is caught and reported to the publisher.
     let err = bus.publish(Boom).await.expect_err("panic propagates as HandlerFailed");
-    let jaeb::EventBusError::HandlerFailed { ref error, attempts: 1, .. } = err else {
+    let jaeb::EventBusError::HandlerFailed(ref failure) = err else {
         panic!("expected HandlerFailed, got {err:?}");
     };
+    assert_eq!(failure.attempts, 1);
+    let error = &failure.error;
     assert_eq!(error.to_string(), "handler panicked: handler panicked on purpose");
     let panicked = error.downcast_ref::<jaeb::HandlerPanicked>().expect("a panic is a HandlerPanicked");
     assert_eq!(panicked.message(), "handler panicked on purpose");
@@ -129,7 +131,7 @@ async fn panics_are_not_retried() {
         .expect("subscribe sync");
 
     let err = bus.publish(Boom).await.expect_err("sync panic propagates");
-    assert!(matches!(err, jaeb::EventBusError::HandlerFailed { attempts: 1, .. }), "got {err:?}");
+    assert!(matches!(err, jaeb::EventBusError::HandlerFailed(ref f) if f.attempts == 1), "got {err:?}");
     bus.shutdown().await.expect("shutdown");
 
     assert_eq!(sync_calls.load(Ordering::SeqCst), 1);

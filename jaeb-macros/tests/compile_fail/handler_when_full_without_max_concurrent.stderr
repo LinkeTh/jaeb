@@ -1,0 +1,5 @@
+error: `when_full` has no effect without `max_concurrent`; set `max_concurrent = N` (N >= 1) or remove `when_full`
+ --> tests/compile_fail/handler_when_full_without_max_concurrent.rs:8:11
+  |
+8 | #[handler(when_full = "drop")]
+  |           ^^^^^^^^^

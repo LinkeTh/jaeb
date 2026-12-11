@@ -1,5 +1,5 @@
 //! Wrong first parameter for dead-letter handler should fail.
-
+#![allow(deprecated)]
 use jaeb::{HandlerResult, dead_letter_handler};
 
 #[derive(Clone)]

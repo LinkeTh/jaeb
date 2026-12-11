@@ -1,5 +1,5 @@
 //! `retry_max_ms` has no effect with the fixed strategy and is rejected.
-
+#![allow(deprecated)]
 use jaeb::{HandlerResult, handler};
 
 #[derive(Clone)]

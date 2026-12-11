@@ -41,7 +41,7 @@ criterion 0.5.1
   Source   : https://github.com/bheisler/criterion.rs
 
 --------------------------------------------------------------------------------
-EXAMPLE DEPENDENCIES  (examples/jaeb-demo only; not part of the library)
+EXAMPLE DEPENDENCIES  (examples/ only; not part of the library)
 --------------------------------------------------------------------------------
 
 tracing-subscriber 0.3.20

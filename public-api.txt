@@ -1,0 +1,470 @@
+pub mod jaeb
+pub use jaeb::DbTransaction
+pub use jaeb::dead_letter_handler
+pub use jaeb::handler
+#[non_exhaustive] pub enum jaeb::CommitError<DbErr>
+pub jaeb::CommitError::Database(DbErr)
+pub jaeb::CommitError::Events(jaeb::EventBusError)
+pub jaeb::CommitError::Stopped
+impl<DbErr: core::error::Error + 'static> core::error::Error for jaeb::CommitError<DbErr>
+pub fn jaeb::CommitError<DbErr>::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl<DbErr: core::fmt::Debug> core::fmt::Debug for jaeb::CommitError<DbErr>
+pub fn jaeb::CommitError<DbErr>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<DbErr: core::fmt::Display> core::fmt::Display for jaeb::CommitError<DbErr>
+pub fn jaeb::CommitError<DbErr>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum jaeb::ConfigError
+#[non_exhaustive] pub jaeb::ConfigError::DuplicateDependency
+pub jaeb::ConfigError::DuplicateDependency::type_name: &'static str
+#[non_exhaustive] pub jaeb::ConfigError::InvalidRetryStrategy
+pub jaeb::ConfigError::InvalidRetryStrategy::base: core::time::Duration
+pub jaeb::ConfigError::InvalidRetryStrategy::max: core::time::Duration
+#[non_exhaustive] pub jaeb::ConfigError::MissingDependency
+pub jaeb::ConfigError::MissingDependency::type_name: &'static str
+pub jaeb::ConfigError::ZeroConcurrency
+pub jaeb::ConfigError::ZeroHandlerTimeout
+impl core::clone::Clone for jaeb::ConfigError
+pub fn jaeb::ConfigError::clone(&self) -> Self
+impl core::cmp::Eq for jaeb::ConfigError
+impl core::cmp::PartialEq for jaeb::ConfigError
+pub fn jaeb::ConfigError::eq(&self, &Self) -> bool
+impl core::convert::From<jaeb::ConfigError> for jaeb::EventBusError
+pub fn jaeb::EventBusError::from(jaeb::ConfigError) -> Self
+impl core::error::Error for jaeb::ConfigError
+impl core::fmt::Debug for jaeb::ConfigError
+pub fn jaeb::ConfigError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for jaeb::ConfigError
+pub fn jaeb::ConfigError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for jaeb::ConfigError
+#[non_exhaustive] pub enum jaeb::EventBusError
+#[non_exhaustive] pub jaeb::EventBusError::AsyncHandlersFailed
+pub jaeb::EventBusError::AsyncHandlersFailed::event_name: &'static str
+pub jaeb::EventBusError::AsyncHandlersFailed::failures: alloc::vec::Vec<jaeb::HandlerFailure>
+pub jaeb::EventBusError::HandlerFailed(alloc::boxed::Box<jaeb::HandlerFailure>)
+#[non_exhaustive] pub jaeb::EventBusError::InvalidConfig
+pub jaeb::EventBusError::InvalidConfig::error: jaeb::ConfigError
+#[non_exhaustive] pub jaeb::EventBusError::MiddlewarePanicked
+pub jaeb::EventBusError::MiddlewarePanicked::event_name: &'static str
+pub jaeb::EventBusError::MiddlewarePanicked::message: alloc::string::String
+#[non_exhaustive] pub jaeb::EventBusError::MiddlewareRejected
+pub jaeb::EventBusError::MiddlewareRejected::event_name: &'static str
+pub jaeb::EventBusError::MiddlewareRejected::reason: alloc::string::String
+#[non_exhaustive] pub jaeb::EventBusError::PermitTimeout
+pub jaeb::EventBusError::PermitTimeout::event_name: &'static str
+pub jaeb::EventBusError::PermitTimeout::timeout: core::time::Duration
+pub jaeb::EventBusError::ShutdownTimeout
+pub jaeb::EventBusError::Stopped
+#[non_exhaustive] pub jaeb::EventBusError::UnsupportedEventType
+pub jaeb::EventBusError::UnsupportedEventType::type_name: &'static str
+pub jaeb::EventBusError::WouldDeadlock
+impl core::clone::Clone for jaeb::EventBusError
+pub fn jaeb::EventBusError::clone(&self) -> Self
+impl core::convert::From<jaeb::ConfigError> for jaeb::EventBusError
+pub fn jaeb::EventBusError::from(jaeb::ConfigError) -> Self
+impl core::error::Error for jaeb::EventBusError
+pub fn jaeb::EventBusError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for jaeb::EventBusError
+pub fn jaeb::EventBusError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for jaeb::EventBusError
+pub fn jaeb::EventBusError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum jaeb::MiddlewareDecision
+pub jaeb::MiddlewareDecision::Continue
+pub jaeb::MiddlewareDecision::Reject(alloc::string::String)
+impl core::clone::Clone for jaeb::MiddlewareDecision
+pub fn jaeb::MiddlewareDecision::clone(&self) -> Self
+impl core::cmp::Eq for jaeb::MiddlewareDecision
+impl core::cmp::PartialEq for jaeb::MiddlewareDecision
+pub fn jaeb::MiddlewareDecision::eq(&self, &Self) -> bool
+impl core::fmt::Debug for jaeb::MiddlewareDecision
+pub fn jaeb::MiddlewareDecision::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for jaeb::MiddlewareDecision
+#[non_exhaustive] pub enum jaeb::RetryStrategy
+pub jaeb::RetryStrategy::Exponential
+pub jaeb::RetryStrategy::Exponential::base: core::time::Duration
+pub jaeb::RetryStrategy::Exponential::max: core::time::Duration
+pub jaeb::RetryStrategy::ExponentialWithJitter
+pub jaeb::RetryStrategy::ExponentialWithJitter::base: core::time::Duration
+pub jaeb::RetryStrategy::ExponentialWithJitter::max: core::time::Duration
+pub jaeb::RetryStrategy::Fixed(core::time::Duration)
+impl core::clone::Clone for jaeb::RetryStrategy
+pub fn jaeb::RetryStrategy::clone(&self) -> Self
+impl core::cmp::Eq for jaeb::RetryStrategy
+impl core::cmp::PartialEq for jaeb::RetryStrategy
+pub fn jaeb::RetryStrategy::eq(&self, &Self) -> bool
+impl core::fmt::Debug for jaeb::RetryStrategy
+pub fn jaeb::RetryStrategy::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for jaeb::RetryStrategy
+impl core::marker::StructuralPartialEq for jaeb::RetryStrategy
+#[non_exhaustive] pub enum jaeb::WhenFull
+pub jaeb::WhenFull::Drop
+pub jaeb::WhenFull::Wait
+impl core::clone::Clone for jaeb::WhenFull
+pub fn jaeb::WhenFull::clone(&self) -> Self
+impl core::cmp::Eq for jaeb::WhenFull
+impl core::cmp::PartialEq for jaeb::WhenFull
+pub fn jaeb::WhenFull::eq(&self, &Self) -> bool
+impl core::default::Default for jaeb::WhenFull
+pub fn jaeb::WhenFull::default() -> Self
+impl core::fmt::Debug for jaeb::WhenFull
+pub fn jaeb::WhenFull::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for jaeb::WhenFull
+pub fn jaeb::WhenFull::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for jaeb::WhenFull
+impl core::marker::StructuralPartialEq for jaeb::WhenFull
+pub struct jaeb::AnyEvent
+impl jaeb::AnyEvent
+pub fn jaeb::AnyEvent::as_any(&self) -> &(dyn core::any::Any + core::marker::Send + core::marker::Sync)
+pub fn jaeb::AnyEvent::downcast_ref<E: jaeb::Event>(&self) -> core::option::Option<&E>
+pub fn jaeb::AnyEvent::event_type_id(&self) -> core::any::TypeId
+pub fn jaeb::AnyEvent::is<E: jaeb::Event>(&self) -> bool
+pub fn jaeb::AnyEvent::name(&self) -> &'static str
+impl core::clone::Clone for jaeb::AnyEvent
+pub fn jaeb::AnyEvent::clone(&self) -> Self
+impl core::fmt::Debug for jaeb::AnyEvent
+pub fn jaeb::AnyEvent::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub struct jaeb::BusStats
+pub jaeb::BusStats::dispatches_in_flight: usize
+pub jaeb::BusStats::global_middlewares: usize
+pub jaeb::BusStats::in_flight_async: usize
+pub jaeb::BusStats::scheduled_pending: usize
+pub jaeb::BusStats::subscriptions_by_event: alloc::collections::btree::map::BTreeMap<&'static str, alloc::vec::Vec<jaeb::HandlerInfo>>
+pub jaeb::BusStats::typed_middlewares: alloc::collections::btree::map::BTreeMap<&'static str, usize>
+pub jaeb::BusStats::wildcard_subscriptions: alloc::vec::Vec<jaeb::HandlerInfo>
+impl jaeb::BusStats
+pub fn jaeb::BusStats::listeners_for<E: jaeb::Event>(&self) -> &[jaeb::HandlerInfo]
+pub fn jaeb::BusStats::total_subscriptions(&self) -> usize
+impl core::clone::Clone for jaeb::BusStats
+pub fn jaeb::BusStats::clone(&self) -> Self
+impl core::fmt::Debug for jaeb::BusStats
+pub fn jaeb::BusStats::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct jaeb::Conditional<H, P>
+impl<H, P> jaeb::Conditional<H, P>
+pub const fn jaeb::Conditional<H, P>::new(H, P) -> Self
+impl<E, H, P> jaeb::EventHandler<E> for jaeb::Conditional<H, P> where E: jaeb::Event, H: jaeb::EventHandler<E>, P: core::ops::function::Fn(&E) -> bool + core::marker::Send + core::marker::Sync + 'static
+pub fn jaeb::Conditional<H, P>::condition(&self, &E) -> bool
+pub fn jaeb::Conditional<H, P>::handle(&self, &E, &jaeb::EventBus) -> impl core::future::future::Future<Output = jaeb::HandlerResult> + core::marker::Send
+pub fn jaeb::Conditional<H, P>::name(&self) -> core::option::Option<&'static str>
+impl<E, H, P> jaeb::SyncEventHandler<E> for jaeb::Conditional<H, P> where E: jaeb::Event, H: jaeb::SyncEventHandler<E>, P: core::ops::function::Fn(&E) -> bool + core::marker::Send + core::marker::Sync + 'static
+pub fn jaeb::Conditional<H, P>::condition(&self, &E) -> bool
+pub fn jaeb::Conditional<H, P>::handle(&self, &E, &jaeb::EventBus) -> jaeb::HandlerResult
+pub fn jaeb::Conditional<H, P>::name(&self) -> core::option::Option<&'static str>
+#[non_exhaustive] pub struct jaeb::DeadLetter
+pub jaeb::DeadLetter::attempts: usize
+pub jaeb::DeadLetter::error: alloc::rcs::arc::Arc<(dyn core::error::Error + core::marker::Send + core::marker::Sync + 'static)>
+pub jaeb::DeadLetter::event: jaeb::AnyEvent
+pub jaeb::DeadLetter::failed_at: std::time::SystemTime
+pub jaeb::DeadLetter::handler_name: core::option::Option<&'static str>
+pub jaeb::DeadLetter::permanent: bool
+pub jaeb::DeadLetter::subscription_id: jaeb::SubscriptionId
+impl core::clone::Clone for jaeb::DeadLetter
+pub fn jaeb::DeadLetter::clone(&self) -> Self
+impl core::fmt::Debug for jaeb::DeadLetter
+pub fn jaeb::DeadLetter::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct jaeb::Deps
+impl jaeb::Deps
+pub fn jaeb::Deps::get<T: core::marker::Send + core::marker::Sync + 'static>(&self) -> core::option::Option<&T>
+pub fn jaeb::Deps::get_required<T: core::marker::Send + core::marker::Sync + 'static>(&self) -> core::result::Result<&T, jaeb::EventBusError>
+pub fn jaeb::Deps::insert<T: core::marker::Send + core::marker::Sync + 'static>(self, T) -> Self
+pub fn jaeb::Deps::new() -> Self
+impl core::default::Default for jaeb::Deps
+pub fn jaeb::Deps::default() -> Self
+impl core::fmt::Debug for jaeb::Deps
+pub fn jaeb::Deps::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct jaeb::EventBus
+impl jaeb::EventBus
+pub const jaeb::EventBus::DEFAULT_STREAM_CAPACITY: usize
+pub fn jaeb::EventBus::stream<E: jaeb::Event>(&self) -> jaeb::EventStream<E>
+pub fn jaeb::EventBus::stream_with_capacity<E: jaeb::Event>(&self, usize) -> jaeb::EventStream<E>
+impl jaeb::EventBus
+pub fn jaeb::EventBus::add_middleware<E, M, Mode>(&self, M) -> core::result::Result<jaeb::Subscription, jaeb::EventBusError> where E: jaeb::Event, M: jaeb::IntoMiddleware<E, Mode>
+pub fn jaeb::EventBus::subscribe<E, H, M>(&self, H) -> core::result::Result<jaeb::Subscription, jaeb::EventBusError> where E: jaeb::Event, H: jaeb::IntoHandler<E, M>
+pub fn jaeb::EventBus::subscribe_all<H, M>(&self, H) -> core::result::Result<jaeb::Subscription, jaeb::EventBusError> where H: jaeb::IntoHandler<jaeb::AnyEvent, M>
+pub fn jaeb::EventBus::subscribe_dead_letters<H, M>(&self, H) -> core::result::Result<jaeb::Subscription, jaeb::EventBusError> where H: jaeb::IntoHandler<jaeb::DeadLetter, M>
+pub fn jaeb::EventBus::subscribe_with_policy<E, H, M>(&self, H, jaeb::SubscriptionPolicy) -> core::result::Result<jaeb::Subscription, jaeb::EventBusError> where E: jaeb::Event, H: jaeb::IntoHandler<E, M>
+impl jaeb::EventBus
+pub fn jaeb::EventBus::builder() -> jaeb::EventBusBuilder
+pub fn jaeb::EventBus::is_running(&self) -> bool
+pub async fn jaeb::EventBus::shutdown(&self) -> core::result::Result<(), jaeb::EventBusError>
+pub fn jaeb::EventBus::shutdown_deadline(&self) -> core::option::Option<tokio::time::instant::Instant>
+pub fn jaeb::EventBus::stats(&self) -> jaeb::BusStats
+pub fn jaeb::EventBus::stopping(&self) -> impl core::future::future::Future<Output = ()> + core::marker::Send + 'static
+pub fn jaeb::EventBus::unsubscribe(&self, jaeb::SubscriptionId) -> core::result::Result<bool, jaeb::EventBusError>
+pub async fn jaeb::EventBus::wait_idle(&self)
+impl jaeb::EventBus
+pub fn jaeb::EventBus::next<E: jaeb::Event>(&self) -> jaeb::NextEvent<E>
+impl jaeb::EventBus
+pub async fn jaeb::EventBus::publish<E>(&self, E) -> core::result::Result<(), jaeb::EventBusError> where E: jaeb::Event
+pub async fn jaeb::EventBus::publish_and_wait<E>(&self, E) -> core::result::Result<(), jaeb::EventBusError> where E: jaeb::Event
+pub async fn jaeb::EventBus::publish_arc<E>(&self, alloc::rcs::arc::Arc<E>) -> core::result::Result<(), jaeb::EventBusError> where E: jaeb::Event
+pub fn jaeb::EventBus::publish_detached<E>(&self, E) -> core::result::Result<(), jaeb::EventBusError> where E: jaeb::Event
+impl jaeb::EventBus
+pub fn jaeb::EventBus::publish_after<E: jaeb::Event>(&self, core::time::Duration, E) -> core::result::Result<jaeb::ScheduledPublish, jaeb::EventBusError>
+impl jaeb::EventBus
+pub fn jaeb::EventBus::record<E: jaeb::Event>(&self) -> jaeb::Recorder<E>
+impl jaeb::EventBus
+pub fn jaeb::EventBus::transactional(&self) -> jaeb::TransactionalEvents
+impl core::clone::Clone for jaeb::EventBus
+pub fn jaeb::EventBus::clone(&self) -> Self
+impl core::fmt::Debug for jaeb::EventBus
+pub fn jaeb::EventBus::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct jaeb::EventBusBuilder
+impl jaeb::EventBusBuilder
+pub const jaeb::EventBusBuilder::DEFAULT_SHUTDOWN_TIMEOUT: core::time::Duration
+pub fn jaeb::EventBusBuilder::build(self) -> core::result::Result<jaeb::EventBus, jaeb::EventBusError>
+pub fn jaeb::EventBusBuilder::dead_letter(self, impl jaeb::DeadLetterDescriptor) -> Self
+pub fn jaeb::EventBusBuilder::deps(self, jaeb::Deps) -> Self
+pub fn jaeb::EventBusBuilder::handler(self, impl jaeb::HandlerDescriptor) -> Self
+pub fn jaeb::EventBusBuilder::handler_timeout(self, core::time::Duration) -> Self
+pub fn jaeb::EventBusBuilder::max_concurrent_async(self, usize) -> Self
+pub fn jaeb::EventBusBuilder::middleware<E, M, Mode>(self, M) -> Self where E: jaeb::Event, M: jaeb::IntoMiddleware<E, Mode>
+pub fn jaeb::EventBusBuilder::publish_permit_timeout(self, core::time::Duration) -> Self
+pub fn jaeb::EventBusBuilder::shutdown_timeout(self, core::time::Duration) -> Self
+pub fn jaeb::EventBusBuilder::shutdown_timeout_unbounded(self) -> Self
+impl core::fmt::Debug for jaeb::EventBusBuilder
+pub fn jaeb::EventBusBuilder::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct jaeb::EventStream<E>
+impl<E: jaeb::Event> futures_core::stream::FusedStream for jaeb::EventStream<E>
+pub fn jaeb::EventStream<E>::is_terminated(&self) -> bool
+impl<E: jaeb::Event> futures_core::stream::Stream for jaeb::EventStream<E>
+pub type jaeb::EventStream<E>::Item = core::result::Result<alloc::rcs::arc::Arc<E>, jaeb::Lagged>
+pub fn jaeb::EventStream<E>::poll_next(core::pin::Pin<&mut Self>, &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<core::option::Option<Self::Item>>
+impl<E> core::fmt::Debug for jaeb::EventStream<E>
+pub fn jaeb::EventStream<E>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub struct jaeb::HandlerFailure
+pub jaeb::HandlerFailure::attempts: usize
+pub jaeb::HandlerFailure::error: alloc::rcs::arc::Arc<(dyn core::error::Error + core::marker::Send + core::marker::Sync + 'static)>
+pub jaeb::HandlerFailure::event_name: &'static str
+pub jaeb::HandlerFailure::handler_name: core::option::Option<&'static str>
+pub jaeb::HandlerFailure::permanent: bool
+pub jaeb::HandlerFailure::subscription_id: jaeb::SubscriptionId
+impl core::clone::Clone for jaeb::HandlerFailure
+pub fn jaeb::HandlerFailure::clone(&self) -> Self
+impl core::error::Error for jaeb::HandlerFailure
+pub fn jaeb::HandlerFailure::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for jaeb::HandlerFailure
+pub fn jaeb::HandlerFailure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for jaeb::HandlerFailure
+pub fn jaeb::HandlerFailure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub struct jaeb::HandlerInfo
+pub jaeb::HandlerInfo::is_async: bool
+pub jaeb::HandlerInfo::name: core::option::Option<&'static str>
+pub jaeb::HandlerInfo::policy: jaeb::SubscriptionPolicy
+pub jaeb::HandlerInfo::subscription_id: jaeb::SubscriptionId
+impl core::clone::Clone for jaeb::HandlerInfo
+pub fn jaeb::HandlerInfo::clone(&self) -> Self
+impl core::fmt::Debug for jaeb::HandlerInfo
+pub fn jaeb::HandlerInfo::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct jaeb::HandlerPanicked
+impl jaeb::HandlerPanicked
+pub fn jaeb::HandlerPanicked::message(&self) -> &str
+impl core::clone::Clone for jaeb::HandlerPanicked
+pub fn jaeb::HandlerPanicked::clone(&self) -> Self
+impl core::error::Error for jaeb::HandlerPanicked
+impl core::fmt::Debug for jaeb::HandlerPanicked
+pub fn jaeb::HandlerPanicked::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for jaeb::HandlerPanicked
+pub fn jaeb::HandlerPanicked::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct jaeb::HandlerTimedOut
+impl jaeb::HandlerTimedOut
+pub fn jaeb::HandlerTimedOut::timeout(&self) -> core::time::Duration
+impl core::clone::Clone for jaeb::HandlerTimedOut
+pub fn jaeb::HandlerTimedOut::clone(&self) -> Self
+impl core::error::Error for jaeb::HandlerTimedOut
+impl core::fmt::Debug for jaeb::HandlerTimedOut
+pub fn jaeb::HandlerTimedOut::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for jaeb::HandlerTimedOut
+pub fn jaeb::HandlerTimedOut::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for jaeb::HandlerTimedOut
+#[non_exhaustive] pub struct jaeb::Lagged
+pub jaeb::Lagged::missed: u64
+impl core::clone::Clone for jaeb::Lagged
+pub fn jaeb::Lagged::clone(&self) -> Self
+impl core::cmp::Eq for jaeb::Lagged
+impl core::cmp::PartialEq for jaeb::Lagged
+pub fn jaeb::Lagged::eq(&self, &Self) -> bool
+impl core::error::Error for jaeb::Lagged
+impl core::fmt::Debug for jaeb::Lagged
+pub fn jaeb::Lagged::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for jaeb::Lagged
+pub fn jaeb::Lagged::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for jaeb::Lagged
+pub struct jaeb::NextEvent<E>
+impl<E: jaeb::Event> core::future::future::Future for jaeb::NextEvent<E>
+pub type jaeb::NextEvent<E>::Output = core::result::Result<alloc::rcs::arc::Arc<E>, jaeb::EventBusError>
+pub fn jaeb::NextEvent<E>::poll(core::pin::Pin<&mut Self>, &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<Self::Output>
+impl<E> core::fmt::Debug for jaeb::NextEvent<E>
+pub fn jaeb::NextEvent<E>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<E> core::ops::drop::Drop for jaeb::NextEvent<E>
+pub fn jaeb::NextEvent<E>::drop(&mut self)
+pub struct jaeb::NonRetryable(pub jaeb::HandlerError)
+impl core::error::Error for jaeb::NonRetryable
+pub fn jaeb::NonRetryable::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for jaeb::NonRetryable
+pub fn jaeb::NonRetryable::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for jaeb::NonRetryable
+pub fn jaeb::NonRetryable::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub struct jaeb::PublishOutcome<'a>
+pub jaeb::PublishOutcome::async_spawned: usize
+pub jaeb::PublishOutcome::cancelled: bool
+pub jaeb::PublishOutcome::elapsed: core::time::Duration
+pub jaeb::PublishOutcome::result: core::result::Result<(), &'a jaeb::EventBusError>
+impl<'a> core::fmt::Debug for jaeb::PublishOutcome<'a>
+pub fn jaeb::PublishOutcome<'a>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct jaeb::Recorder<E>
+impl<E: jaeb::Event> jaeb::Recorder<E>
+pub fn jaeb::Recorder<E>::clear(&self)
+pub fn jaeb::Recorder<E>::events(&self) -> alloc::vec::Vec<alloc::rcs::arc::Arc<E>>
+pub fn jaeb::Recorder<E>::is_empty(&self) -> bool
+pub fn jaeb::Recorder<E>::last(&self) -> core::option::Option<alloc::rcs::arc::Arc<E>>
+pub fn jaeb::Recorder<E>::len(&self) -> usize
+pub async fn jaeb::Recorder<E>::wait_for(&self, usize, core::time::Duration) -> core::result::Result<alloc::vec::Vec<alloc::rcs::arc::Arc<E>>, jaeb::WaitTimeout>
+impl<E> core::fmt::Debug for jaeb::Recorder<E>
+pub fn jaeb::Recorder<E>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct jaeb::ScheduledPublish
+impl jaeb::ScheduledPublish
+pub fn jaeb::ScheduledPublish::cancel(&self) -> bool
+pub fn jaeb::ScheduledPublish::is_pending(&self) -> bool
+impl core::fmt::Debug for jaeb::ScheduledPublish
+pub fn jaeb::ScheduledPublish::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct jaeb::Subscription
+impl jaeb::Subscription
+pub const fn jaeb::Subscription::id(&self) -> jaeb::SubscriptionId
+pub fn jaeb::Subscription::into_guard(self) -> jaeb::SubscriptionGuard
+pub const fn jaeb::Subscription::name(&self) -> core::option::Option<&'static str>
+pub fn jaeb::Subscription::unsubscribe(self) -> core::result::Result<bool, jaeb::EventBusError>
+impl core::clone::Clone for jaeb::Subscription
+pub fn jaeb::Subscription::clone(&self) -> Self
+impl core::fmt::Debug for jaeb::Subscription
+pub fn jaeb::Subscription::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct jaeb::SubscriptionGuard
+impl jaeb::SubscriptionGuard
+pub fn jaeb::SubscriptionGuard::disarm(&mut self)
+pub fn jaeb::SubscriptionGuard::id(&self) -> core::option::Option<jaeb::SubscriptionId>
+pub fn jaeb::SubscriptionGuard::name(&self) -> core::option::Option<&'static str>
+impl core::fmt::Debug for jaeb::SubscriptionGuard
+pub fn jaeb::SubscriptionGuard::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::ops::drop::Drop for jaeb::SubscriptionGuard
+pub fn jaeb::SubscriptionGuard::drop(&mut self)
+pub struct jaeb::SubscriptionId
+impl jaeb::SubscriptionId
+pub const fn jaeb::SubscriptionId::as_u64(self) -> u64
+pub const fn jaeb::SubscriptionId::is_middleware(self) -> bool
+impl core::clone::Clone for jaeb::SubscriptionId
+pub fn jaeb::SubscriptionId::clone(&self) -> Self
+impl core::cmp::Eq for jaeb::SubscriptionId
+impl core::cmp::PartialEq for jaeb::SubscriptionId
+pub fn jaeb::SubscriptionId::eq(&self, &Self) -> bool
+impl core::fmt::Debug for jaeb::SubscriptionId
+pub fn jaeb::SubscriptionId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for jaeb::SubscriptionId
+pub fn jaeb::SubscriptionId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for jaeb::SubscriptionId
+pub fn jaeb::SubscriptionId::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for jaeb::SubscriptionId
+impl core::marker::StructuralPartialEq for jaeb::SubscriptionId
+#[non_exhaustive] pub struct jaeb::SubscriptionPolicy
+pub jaeb::SubscriptionPolicy::dead_letter: bool
+pub jaeb::SubscriptionPolicy::max_concurrent: core::option::Option<usize>
+pub jaeb::SubscriptionPolicy::max_retries: usize
+pub jaeb::SubscriptionPolicy::name: core::option::Option<&'static str>
+pub jaeb::SubscriptionPolicy::order: i32
+pub jaeb::SubscriptionPolicy::retry_if: core::option::Option<jaeb::RetryPredicate>
+pub jaeb::SubscriptionPolicy::retry_strategy: jaeb::RetryStrategy
+pub jaeb::SubscriptionPolicy::timeout: core::option::Option<core::time::Duration>
+pub jaeb::SubscriptionPolicy::when_full: jaeb::WhenFull
+impl jaeb::SubscriptionPolicy
+pub const jaeb::SubscriptionPolicy::DEFAULT_RETRY_DELAY: core::time::Duration
+pub const fn jaeb::SubscriptionPolicy::new() -> Self
+pub const fn jaeb::SubscriptionPolicy::with_dead_letter(self, bool) -> Self
+pub const fn jaeb::SubscriptionPolicy::with_max_concurrent(self, usize) -> Self
+pub const fn jaeb::SubscriptionPolicy::with_max_retries(self, usize) -> Self
+pub const fn jaeb::SubscriptionPolicy::with_name(self, &'static str) -> Self
+pub const fn jaeb::SubscriptionPolicy::with_order(self, i32) -> Self
+pub const fn jaeb::SubscriptionPolicy::with_retry_if(self, jaeb::RetryPredicate) -> Self
+pub const fn jaeb::SubscriptionPolicy::with_retry_strategy(self, jaeb::RetryStrategy) -> Self
+pub const fn jaeb::SubscriptionPolicy::with_timeout(self, core::time::Duration) -> Self
+pub const fn jaeb::SubscriptionPolicy::with_when_full(self, jaeb::WhenFull) -> Self
+impl core::clone::Clone for jaeb::SubscriptionPolicy
+pub fn jaeb::SubscriptionPolicy::clone(&self) -> Self
+impl core::cmp::Eq for jaeb::SubscriptionPolicy
+impl core::cmp::PartialEq for jaeb::SubscriptionPolicy
+pub fn jaeb::SubscriptionPolicy::eq(&self, &Self) -> bool
+impl core::default::Default for jaeb::SubscriptionPolicy
+pub fn jaeb::SubscriptionPolicy::default() -> Self
+impl core::fmt::Debug for jaeb::SubscriptionPolicy
+pub fn jaeb::SubscriptionPolicy::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for jaeb::SubscriptionPolicy
+pub struct jaeb::TransactionalEvents
+impl jaeb::TransactionalEvents
+pub async fn jaeb::TransactionalEvents::commit(self) -> core::result::Result<(), jaeb::EventBusError>
+pub fn jaeb::TransactionalEvents::is_empty(&self) -> bool
+pub fn jaeb::TransactionalEvents::len(&self) -> usize
+pub fn jaeb::TransactionalEvents::publish<E>(&mut self, E) -> core::result::Result<(), jaeb::EventBusError> where E: jaeb::Event
+pub fn jaeb::TransactionalEvents::rollback(self)
+impl jaeb::TransactionalEvents
+pub async fn jaeb::TransactionalEvents::commit_with<T: jaeb_persistence::DbTransaction>(self, T) -> core::result::Result<(), jaeb::CommitError<<T as jaeb_persistence::DbTransaction>::Error>>
+impl core::fmt::Debug for jaeb::TransactionalEvents
+pub fn jaeb::TransactionalEvents::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::ops::drop::Drop for jaeb::TransactionalEvents
+pub fn jaeb::TransactionalEvents::drop(&mut self)
+#[non_exhaustive] pub struct jaeb::WaitTimeout
+pub jaeb::WaitTimeout::expected: usize
+pub jaeb::WaitTimeout::got: usize
+impl core::clone::Clone for jaeb::WaitTimeout
+pub fn jaeb::WaitTimeout::clone(&self) -> Self
+impl core::cmp::Eq for jaeb::WaitTimeout
+impl core::cmp::PartialEq for jaeb::WaitTimeout
+pub fn jaeb::WaitTimeout::eq(&self, &Self) -> bool
+impl core::error::Error for jaeb::WaitTimeout
+impl core::fmt::Debug for jaeb::WaitTimeout
+pub fn jaeb::WaitTimeout::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for jaeb::WaitTimeout
+pub fn jaeb::WaitTimeout::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for jaeb::WaitTimeout
+pub trait jaeb::DeadLetterDescriptor: core::marker::Send + core::marker::Sync + 'static
+pub fn jaeb::DeadLetterDescriptor::register_dead_letter(&self, &jaeb::EventBus, &jaeb::Deps) -> core::result::Result<jaeb::Subscription, jaeb::EventBusError>
+pub trait jaeb::Event: core::marker::Send + core::marker::Sync + 'static
+impl<T: core::marker::Send + core::marker::Sync + 'static> jaeb::Event for T
+pub trait jaeb::EventHandler<E: jaeb::Event>: core::marker::Send + core::marker::Sync + 'static
+pub fn jaeb::EventHandler::condition(&self, &E) -> bool
+pub fn jaeb::EventHandler::handle(&self, &E, &jaeb::EventBus) -> impl core::future::future::Future<Output = jaeb::HandlerResult> + core::marker::Send
+pub fn jaeb::EventHandler::name(&self) -> core::option::Option<&'static str>
+impl<E, F, Fut> jaeb::EventHandler<E> for F where E: jaeb::Event + core::clone::Clone, F: core::ops::function::Fn(E, jaeb::EventBus) -> Fut + core::marker::Send + core::marker::Sync + 'static, Fut: core::future::future::Future<Output = jaeb::HandlerResult> + core::marker::Send + 'static
+pub fn F::condition(&self, &E) -> bool
+pub fn F::handle(&self, &E, &jaeb::EventBus) -> impl core::future::future::Future<Output = jaeb::HandlerResult> + core::marker::Send
+pub fn F::name(&self) -> core::option::Option<&'static str>
+impl<E, H, P> jaeb::EventHandler<E> for jaeb::Conditional<H, P> where E: jaeb::Event, H: jaeb::EventHandler<E>, P: core::ops::function::Fn(&E) -> bool + core::marker::Send + core::marker::Sync + 'static
+pub fn jaeb::Conditional<H, P>::condition(&self, &E) -> bool
+pub fn jaeb::Conditional<H, P>::handle(&self, &E, &jaeb::EventBus) -> impl core::future::future::Future<Output = jaeb::HandlerResult> + core::marker::Send
+pub fn jaeb::Conditional<H, P>::name(&self) -> core::option::Option<&'static str>
+pub trait jaeb::HandlerDescriptor: core::marker::Send + core::marker::Sync + 'static
+pub fn jaeb::HandlerDescriptor::register(&self, &jaeb::EventBus, &jaeb::Deps) -> core::result::Result<jaeb::Subscription, jaeb::EventBusError>
+pub trait jaeb::IntoHandler<E: jaeb::Event, Mode>: jaeb::handler::sealed::Handler<E, Mode>
+pub trait jaeb::IntoMiddleware<E: jaeb::Event, Mode>: jaeb::handler::sealed::Middleware<E, Mode>
+pub trait jaeb::Middleware<E: jaeb::Event>: core::marker::Send + core::marker::Sync + 'static
+pub fn jaeb::Middleware::after(&self, &E, &jaeb::PublishOutcome<'_>)
+pub fn jaeb::Middleware::process<'a>(&'a self, &'a E) -> impl core::future::future::Future<Output = jaeb::MiddlewareDecision> + core::marker::Send + 'a
+pub trait jaeb::SyncEventHandler<E: jaeb::Event>: core::marker::Send + core::marker::Sync + 'static
+pub fn jaeb::SyncEventHandler::condition(&self, &E) -> bool
+pub fn jaeb::SyncEventHandler::handle(&self, &E, &jaeb::EventBus) -> jaeb::HandlerResult
+pub fn jaeb::SyncEventHandler::name(&self) -> core::option::Option<&'static str>
+impl<E, F> jaeb::SyncEventHandler<E> for F where E: jaeb::Event, F: core::ops::function::Fn(&E, &jaeb::EventBus) -> jaeb::HandlerResult + core::marker::Send + core::marker::Sync + 'static
+pub fn F::condition(&self, &E) -> bool
+pub fn F::handle(&self, &E, &jaeb::EventBus) -> jaeb::HandlerResult
+pub fn F::name(&self) -> core::option::Option<&'static str>
+impl<E, H, P> jaeb::SyncEventHandler<E> for jaeb::Conditional<H, P> where E: jaeb::Event, H: jaeb::SyncEventHandler<E>, P: core::ops::function::Fn(&E) -> bool + core::marker::Send + core::marker::Sync + 'static
+pub fn jaeb::Conditional<H, P>::condition(&self, &E) -> bool
+pub fn jaeb::Conditional<H, P>::handle(&self, &E, &jaeb::EventBus) -> jaeb::HandlerResult
+pub fn jaeb::Conditional<H, P>::name(&self) -> core::option::Option<&'static str>
+pub trait jaeb::SyncMiddleware<E: jaeb::Event>: core::marker::Send + core::marker::Sync + 'static
+pub fn jaeb::SyncMiddleware::after(&self, &E, &jaeb::PublishOutcome<'_>)
+pub fn jaeb::SyncMiddleware::process(&self, &E) -> jaeb::MiddlewareDecision
+impl<E, F> jaeb::SyncMiddleware<E> for F where E: jaeb::Event, F: core::ops::function::Fn(&E) -> jaeb::MiddlewareDecision + core::marker::Send + core::marker::Sync + 'static
+pub fn F::after(&self, &E, &jaeb::PublishOutcome<'_>)
+pub fn F::process(&self, &E) -> jaeb::MiddlewareDecision
+pub fn jaeb::async_handler_fn<E, F, Fut>(F) -> F where E: jaeb::Event + core::clone::Clone, F: core::ops::function::Fn(E, jaeb::EventBus) -> Fut + core::marker::Send + core::marker::Sync + 'static, Fut: core::future::future::Future<Output = jaeb::HandlerResult> + core::marker::Send + 'static
+pub fn jaeb::middleware_fn<E, F>(F) -> F where E: jaeb::Event, F: core::ops::function::Fn(&E) -> jaeb::MiddlewareDecision + core::marker::Send + core::marker::Sync + 'static
+pub fn jaeb::non_retryable(impl core::convert::Into<jaeb::HandlerError>) -> jaeb::HandlerError
+pub fn jaeb::sync_handler_fn<E, F>(F) -> F where E: jaeb::Event, F: core::ops::function::Fn(&E, &jaeb::EventBus) -> jaeb::HandlerResult + core::marker::Send + core::marker::Sync + 'static
+pub type jaeb::HandlerError = alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync + 'static)>
+pub type jaeb::HandlerResult = core::result::Result<(), jaeb::HandlerError>
+pub type jaeb::RetryPredicate = fn(&(dyn core::error::Error + core::marker::Send + core::marker::Sync + 'static)) -> bool

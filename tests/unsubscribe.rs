@@ -161,10 +161,10 @@ async fn concurrent_publish_and_unsubscribe_is_safe() {
 async fn listener_and_middleware_ids_are_numbered_separately() {
     let bus = EventBus::builder().build().expect("valid config");
     let mw1 = bus
-        .add_sync_middleware(|_: &'static str, _: &(dyn std::any::Any + Send + Sync)| jaeb::MiddlewareDecision::Continue)
+        .add_middleware(|_: &jaeb::AnyEvent| jaeb::MiddlewareDecision::Continue)
         .expect("add middleware");
     let mw2 = bus
-        .add_sync_middleware(|_: &'static str, _: &(dyn std::any::Any + Send + Sync)| jaeb::MiddlewareDecision::Continue)
+        .add_middleware(|_: &jaeb::AnyEvent| jaeb::MiddlewareDecision::Continue)
         .expect("add middleware");
     let listener = bus.subscribe(|_: &Tick, _: &EventBus| -> HandlerResult { Ok(()) }).expect("subscribe");
 

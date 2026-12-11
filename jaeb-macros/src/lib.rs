@@ -1,4 +1,10 @@
 //! Proc macros for `jaeb` handler generation and registration.
+//!
+//! **Deprecated since 0.8.0**: `#[handler]` and `#[dead_letter_handler]` will be removed before 1.0. Implement
+//! `EventHandler` / `SyncEventHandler` (or use a closure) and subscribe it with `EventBus::subscribe_with_policy`, or
+//! register a `HandlerDescriptor` via `EventBusBuilder::handler`; see
+//! [Migrating from the standalone macros](https://github.com/LinkeTh/jaeb/blob/main/USAGE.md#migrating-from-the-standalone-macros).
+//! summer-rs users keep `#[event_listener]` (crate `summer-jaeb`), which is not deprecated.
 
 mod codegen;
 mod validate;
@@ -6,7 +12,6 @@ mod validate;
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::ext::IdentExt;
 use syn::{ItemFn, parse_macro_input};
 
 use codegen::{
@@ -18,6 +23,8 @@ use validate::parse_dep_params;
 
 /// Marks a free function as a jaeb event handler and generates a companion
 /// handler struct that implements `HandlerDescriptor`.
+///
+/// **Deprecated**: will be removed before 1.0; see the crate docs for the replacement.
 ///
 /// The macro keeps the function as written (callable under its own name, e.g. from
 /// unit tests) and emits a struct named after it in PascalCase plus `Handler`
@@ -51,13 +58,15 @@ use validate::parse_dep_params;
 ///
 /// # Policy attributes
 ///
-/// Unset attributes keep the bus default policy
-/// (`EventBusBuilder::default_subscription_policy`, which never sets retries). `order` follows Spring
+/// Unset attributes keep `SubscriptionPolicy::default()`. `order` follows Spring
 /// `@Order`: lower runs first (default 0). `retry_if = path::to_fn` names a
 /// `fn(&(dyn Error + Send + Sync)) -> bool` that decides per error whether to
 /// retry (requires `retries`). `timeout_ms = N` (async only) overrides the bus
-/// `handler_timeout` for this listener. `max_concurrent = N` (async only) drops
-/// events for this listener while `N` invocations are queued or running.
+/// `handler_timeout` for this listener. `max_concurrent = N` (async only) limits
+/// this listener to `N` invocations queued or running; while it is full `publish` waits for a slot, or
+/// drops the event for this listener with `when_full = "drop"` (`when_full = "wait" | "drop"` needs `max_concurrent`).
+/// `condition = path::to_fn` names a `fn(&EventType) -> bool`; the handler skips
+/// events for which it returns `false` (sync and async; see `EventHandler::condition`).
 ///
 /// `retry_strategy` is one of `"fixed"` (needs `retry_base_ms`), `"exponential"`
 /// or `"exponential_jitter"` (both need `retry_base_ms` and `retry_max_ms`); all
@@ -113,7 +122,7 @@ use validate::parse_dep_params;
 /// ```
 ///
 /// A missing dependency causes `build()` to return
-/// `EventBusError::MissingDependency`.
+/// `ConfigError::MissingDependency`.
 ///
 /// # Publishing follow-up events
 ///
@@ -135,6 +144,10 @@ use validate::parse_dep_params;
 /// Handlers for `DeadLetter` events **must** use
 /// [`#[dead_letter_handler]`](dead_letter_handler) instead. Using `#[handler]`
 /// on a function that takes `&DeadLetter` is a compile-time error.
+#[deprecated(
+    since = "0.8.0",
+    note = "`#[handler]` / `#[dead_letter_handler]` are deprecated and will be removed before 1.0: subscribe with `EventBus::subscribe_with_policy` / `EventBusBuilder::handler` and a `SubscriptionPolicy`, see USAGE.md#migrating-from-the-standalone-macros"
+)]
 #[proc_macro_attribute]
 pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
     let func = parse_macro_input!(item as ItemFn);
@@ -153,8 +166,13 @@ pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// companion handler struct that implements
 /// `DeadLetterDescriptor`.
 ///
-/// The function **must** be synchronous and take `&DeadLetter` as its first
-/// parameter. Subscription-policy attributes (`retries`, `retry_strategy`,
+/// **Deprecated**: will be removed before 1.0; subscribe a `SyncEventHandler<DeadLetter>` with
+/// `EventBus::subscribe_dead_letters` instead.
+///
+/// The function may be sync or `async` (it then implements `SyncEventHandler<DeadLetter>`
+/// or `EventHandler<DeadLetter>`) and takes `&DeadLetter` as its first
+/// parameter. Async ones are awaited inside the failing listener's task, in `order`
+/// with the other dead-letter listeners. Subscription-policy attributes (`retries`, `retry_strategy`,
 /// etc.) are not supported; only `name = ".."` is accepted.
 ///
 /// The macro keeps the function as written (callable under its own name, e.g. from
@@ -164,7 +182,7 @@ pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```rust,ignore
 /// #[dead_letter_handler]
 /// fn on_dead_letter(event: &DeadLetter) -> HandlerResult {
-///     eprintln!("dead letter: {:?}", event.event_name);
+///     eprintln!("dead letter: {:?}", event.event.name());
 ///     Ok(())
 /// }
 ///
@@ -185,6 +203,10 @@ pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///     Ok(())
 /// }
 /// ```
+#[deprecated(
+    since = "0.8.0",
+    note = "`#[handler]` / `#[dead_letter_handler]` are deprecated and will be removed before 1.0: subscribe with `EventBus::subscribe_with_policy` / `EventBusBuilder::handler` and a `SubscriptionPolicy`, see USAGE.md#migrating-from-the-standalone-macros"
+)]
 #[proc_macro_attribute]
 pub fn dead_letter_handler(attr: TokenStream, item: TokenStream) -> TokenStream {
     let func = parse_macro_input!(item as ItemFn);
@@ -208,7 +230,6 @@ fn expand_handler(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<TokenStream2>
 
     let is_async = func.sig.asyncness.is_some();
     let fn_name = &func.sig.ident;
-    let fn_name_str = fn_name.unraw().to_string();
 
     let event_ty = extract_event_type(&func.sig, "`event: &EventType`")?;
 
@@ -227,8 +248,6 @@ fn expand_handler(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<TokenStream2>
     let (dep_params, bus_pos) = parse_dep_params(&func.sig.inputs)?;
     let has_deps = !dep_params.is_empty();
 
-    let handler_name = attrs.listener_name(&fn_name_str);
-
     let handler_ident = handler_struct_ident(fn_name)?;
     // The struct matches the function's visibility; the function stays callable under its own name.
     let vis = &func.vis;
@@ -243,7 +262,7 @@ fn expand_handler(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<TokenStream2>
         (&handler_ident, quote! {})
     };
     let call_ident = call_ident_at_return_type(fn_name, &func.sig.output);
-    let handler_impl = gen_handler_impl(is_async, handler_ty, event_ty, &call_ident, &dep_params, handler_name, bus_pos);
+    let handler_impl = gen_handler_impl(is_async, handler_ty, event_ty, &call_ident, &dep_params, &attrs, bus_pos);
     let descriptor_impl = gen_handler_descriptor_impl(&handler_ident, handler_ty, event_ty, &attrs, &dep_params);
 
     Ok(quote! {
@@ -263,17 +282,9 @@ fn expand_handler(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<TokenStream2>
 fn expand_dead_letter_handler(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<TokenStream2> {
     check_signature(&func.sig, "#[dead_letter_handler]", "one parameter: `event: &DeadLetter`")?;
 
-    if func.sig.asyncness.is_some() {
-        return Err(syn::Error::new_spanned(
-            &func.sig,
-            "#[dead_letter_handler] must be synchronous — remove `async` (dead-letter handlers implement SyncEventHandler)",
-        ));
-    }
-
     attrs.reject_subscription_policy("dead-letter handlers")?;
 
     let fn_name = &func.sig.ident;
-    let fn_name_str = fn_name.unraw().to_string();
 
     let event_ty = extract_event_type(&func.sig, "`event: &DeadLetter`")?;
 
@@ -295,8 +306,6 @@ fn expand_dead_letter_handler(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<T
         ));
     }
 
-    let handler_name = attrs.listener_name(&fn_name_str);
-
     let handler_ident = handler_struct_ident(fn_name)?;
     // The struct matches the function's visibility; the function stays callable under its own name.
     let vis = &func.vis;
@@ -310,7 +319,7 @@ fn expand_dead_letter_handler(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<T
         (&handler_ident, quote! {})
     };
     let call_ident = call_ident_at_return_type(fn_name, &func.sig.output);
-    let sync_impl = gen_handler_impl(false, handler_ty, event_ty, &call_ident, &dep_params, handler_name, None);
+    let handler_impl = gen_handler_impl(func.sig.asyncness.is_some(), handler_ty, event_ty, &call_ident, &dep_params, &attrs, None);
     let descriptor_impl = gen_dead_letter_descriptor_impl(&handler_ident, handler_ty, &dep_params);
 
     Ok(quote! {
@@ -321,7 +330,7 @@ fn expand_dead_letter_handler(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<T
         #[doc = ::core::concat!("Generated descriptor for [`", ::core::stringify!(#fn_name), "`]; register it with the `EventBus` builder.")]
         #vis struct #handler_ident;
 
-        #sync_impl
+        #handler_impl
 
         #descriptor_impl
     })

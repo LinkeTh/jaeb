@@ -47,11 +47,8 @@ async fn main() {
 
         bus.publish(Tick).await.expect("publish failed");
         println!("inside guard scope: {}", count.load(Ordering::SeqCst)); // 2
-        // _guard drops here → listener removed
+        // _guard drops here → listener removed (synchronously)
     }
-
-    // Small yield to let the guard's async unsubscribe complete.
-    tokio::task::yield_now().await;
 
     bus.publish(Tick).await.expect("publish failed");
     println!("after guard dropped + publish: {}", count.load(Ordering::SeqCst)); // still 2

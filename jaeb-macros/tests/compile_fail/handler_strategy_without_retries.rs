@@ -1,5 +1,5 @@
 //! Retry strategy attributes without retries should fail.
-
+#![allow(deprecated)]
 use jaeb::{HandlerResult, handler};
 
 #[derive(Clone)]

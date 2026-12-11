@@ -309,8 +309,8 @@ async fn memory_no_listener_accumulation() {
     }
 
     let stats = bus.stats();
-    assert_eq!(stats.total_subscriptions, 0);
-    assert!(stats.registered_event_types.is_empty());
+    assert_eq!(stats.total_subscriptions(), 0);
+    assert!(stats.subscriptions_by_event.is_empty());
 
     bus.shutdown().await.expect("shutdown");
 }

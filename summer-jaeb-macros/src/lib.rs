@@ -2,7 +2,7 @@
 //!
 //! Provides the `#[event_listener]` attribute macro that generates:
 //! - A handler struct implementing `EventHandler<E>` (async) or `SyncEventHandler<E>` (sync)
-//! - A registrar struct implementing `TypedListenerRegistrar`
+//! - A registrar struct implementing `summer_jaeb::_private::TypedListenerRegistrar`
 //! - An `inventory::submit!` call for auto-collection by `SummerJaeb` plugin
 //!
 //! This crate is not intended for direct use — import `event_listener` from `summer_jaeb` instead.
@@ -17,7 +17,7 @@ use syn::ext::IdentExt;
 use syn::{ItemFn, parse_macro_input};
 
 use codegen::{gen_handler_impl, gen_stateful_structs, gen_stateless_structs, gen_subscribe_call};
-use jaeb_macro_support::{PolicyAttrs, call_ident_at_return_type, check_signature, extract_event_type, is_dead_letter_type};
+use jaeb_macro_support::{PolicyAttrs, borrow_wrapper_params, call_ident_at_return_type, check_signature, extract_event_type, is_dead_letter_type};
 use validate::parse_state_params;
 
 /// Marks a free function as an event listener that is auto-registered by the `SummerJaeb` plugin.
@@ -44,6 +44,13 @@ use validate::parse_state_params;
 ///
 /// # With state injection
 ///
+/// Each `Component<T>` is fetched from the app (and cloned) once at registration,
+/// then lent to the listener by reference on every event (no per-event clone):
+/// the function's parameter is rewritten to `Component<&T>`, so `db` binds to `&DbPool`
+/// and a direct call passes a borrow: `on_order_placed(&event, Component(&db))`.
+/// A body that needs an owned value (moving it into `tokio::spawn`, mutating it) clones it:
+/// `let db = db.clone();`.
+///
 /// ```rust,ignore
 /// #[event_listener]
 /// async fn on_order_placed(event: &OrderPlacedEvent, Component(db): Component<DbPool>) -> HandlerResult {
@@ -54,10 +61,13 @@ use validate::parse_state_params;
 ///
 /// # Failure policy attributes
 ///
-/// Unset attributes keep the bus default policy. `order` follows Spring
+/// Unset attributes keep `SubscriptionPolicy::default()`. `order` follows Spring
 /// `@Order`: lower runs first (default 0). `timeout_ms = N` (async only)
 /// overrides the bus `handler_timeout` for this listener. `max_concurrent = N`
-/// (async only) drops events for this listener while `N` invocations are queued or running.
+/// (async only) limits this listener to `N` invocations queued or running; while it is full `publish`
+/// waits for a slot, or drops the event with `when_full = "drop"` (`when_full = "wait" | "drop"` needs `max_concurrent`).
+/// `condition = path::to_fn` names a `fn(&EventType) -> bool`; the listener skips
+/// events for which it returns `false` (sync and async; rejected on `DeadLetter` listeners).
 ///
 /// ```rust,ignore
 /// // Fixed delay
@@ -85,7 +95,8 @@ use validate::parse_state_params;
 /// # Dead letter listener
 ///
 /// When the event type is `DeadLetter`, `subscribe_dead_letters()` is used automatically
-/// to prevent infinite recursion.
+/// to prevent infinite recursion. The listener may be sync or `async`; async ones are
+/// awaited inside the failing listener's task, in order with the other dead-letter listeners.
 ///
 /// ```rust,ignore
 /// #[event_listener]
@@ -139,14 +150,6 @@ fn expand_event_listener(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<TokenS
     // Check if this is a DeadLetter listener (last path segment is "DeadLetter")
     let is_dead_letter = is_dead_letter_type(event_ty);
 
-    // DeadLetter listeners must be synchronous (subscribe_dead_letters requires SyncEventHandler)
-    if is_dead_letter && is_async {
-        return Err(syn::Error::new_spanned(
-            &func.sig,
-            "DeadLetter listeners must be synchronous — remove `async` (subscribe_dead_letters requires SyncEventHandler)",
-        ));
-    }
-
     // Subscription policy attributes are not supported on DeadLetter listeners
     // (subscribe_dead_letters hard-codes its own policy with dead_letter: false)
     if is_dead_letter {
@@ -168,16 +171,10 @@ fn expand_event_listener(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<TokenS
         ));
     }
 
-    // ── Listener name resolution ─────────────────────────────────────────
-    //
-    //  - Default (no `name` attr): use the function name
-    //  - `name = "custom"`:        use the custom name
-    //  - `name = ""`:              opt out of naming (None)
-    let listener_name = attrs.listener_name(&fn_name_str);
-
     // Build the generated code
     let call_ident = call_ident_at_return_type(fn_name, &func.sig.output);
-    let handler_trait_impl = gen_handler_impl(is_async, event_ty, &call_ident, &state_params, listener_name, bus_pos);
+    // Listener name: the `name` attribute, else the function name; `name = ""` opts out.
+    let handler_trait_impl = gen_handler_impl(is_async, event_ty, &call_ident, &state_params, &attrs, bus_pos);
 
     let subscribe_call = gen_subscribe_call(event_ty, is_dead_letter, &attrs, &fn_name_str, has_state);
 
@@ -194,6 +191,10 @@ fn expand_event_listener(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<TokenS
         // Already included in gen_stateless_structs
         quote! {}
     };
+
+    // `Component<T>` params become `Component<&T>`: the listener lends its fields instead of cloning per event.
+    let mut func = func;
+    borrow_wrapper_params(&mut func, "Component", quote! { ::summer::extractor::Component });
 
     Ok(quote! {
         #[allow(dead_code)]

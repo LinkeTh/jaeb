@@ -65,8 +65,8 @@ async fn stats_empty_bus() {
     let bus = EventBus::builder().build().expect("valid config");
 
     let stats = bus.stats();
-    assert_eq!(stats.total_subscriptions, 0);
-    assert!(stats.registered_event_types.is_empty());
+    assert_eq!(stats.total_subscriptions(), 0);
+    assert!(stats.subscriptions_by_event.is_empty());
     assert!(stats.subscriptions_by_event.is_empty());
     assert_eq!(stats.dispatches_in_flight, 0);
     assert_eq!(stats.in_flight_async, 0);
@@ -81,13 +81,13 @@ async fn stats_after_subscriptions() {
     let _sub_b = bus.subscribe(SyncHandlerB).expect("subscribe b");
 
     let stats = bus.stats();
-    assert_eq!(stats.total_subscriptions, 2);
-    assert_eq!(stats.registered_event_types.len(), 2);
+    assert_eq!(stats.total_subscriptions(), 2);
+    assert_eq!(stats.subscriptions_by_event.len(), 2);
 
     // EventA should have 1 listener named "handler-a"
     let event_a_name = stats
-        .registered_event_types
-        .iter()
+        .subscriptions_by_event
+        .keys()
         .find(|n| n.contains("EventA"))
         .expect("EventA should be registered");
     let a_listeners = &stats.subscriptions_by_event[event_a_name];
@@ -96,8 +96,8 @@ async fn stats_after_subscriptions() {
 
     // EventB's listener has no name(), so it is named after its type
     let event_b_name = stats
-        .registered_event_types
-        .iter()
+        .subscriptions_by_event
+        .keys()
         .find(|n| n.contains("EventB"))
         .expect("EventB should be registered");
     let b_listeners = &stats.subscriptions_by_event[event_b_name];
@@ -151,7 +151,7 @@ async fn stats_still_work_after_shutdown() {
     bus.shutdown().await.expect("shutdown");
 
     let stats = bus.stats();
-    assert_eq!(stats.total_subscriptions, 1);
+    assert_eq!(stats.total_subscriptions(), 1);
     assert_eq!(stats.listeners_for::<EventA>().len(), 1);
     assert!(stats.listeners_for::<EventB>().is_empty());
     assert_eq!(stats.in_flight_async, 0);
@@ -207,29 +207,29 @@ async fn stats_after_unsubscribe() {
     let sub = bus.subscribe(SyncHandlerA).expect("subscribe");
 
     let stats = bus.stats();
-    assert_eq!(stats.total_subscriptions, 1);
+    assert_eq!(stats.total_subscriptions(), 1);
 
     sub.unsubscribe().expect("unsubscribe");
 
     let stats = bus.stats();
-    assert_eq!(stats.total_subscriptions, 0);
+    assert_eq!(stats.total_subscriptions(), 0);
     // Event type should still be tracked but with empty listener list removed.
     // After removing the last listener for a type, the entry is cleaned up.
-    assert!(stats.registered_event_types.is_empty());
+    assert!(stats.subscriptions_by_event.is_empty());
 
     bus.shutdown().await.expect("shutdown");
 }
 
 struct PassAll;
 
-impl jaeb::SyncMiddleware for PassAll {
-    fn process(&self, _: &'static str, _: &(dyn std::any::Any + Send + Sync)) -> jaeb::MiddlewareDecision {
+impl jaeb::SyncMiddleware<jaeb::AnyEvent> for PassAll {
+    fn process(&self, _: &jaeb::AnyEvent) -> jaeb::MiddlewareDecision {
         jaeb::MiddlewareDecision::Continue
     }
 }
 
-impl jaeb::TypedSyncMiddleware<EventA> for PassAll {
-    fn process(&self, _: &'static str, _: &EventA) -> jaeb::MiddlewareDecision {
+impl jaeb::SyncMiddleware<EventA> for PassAll {
+    fn process(&self, _: &EventA) -> jaeb::MiddlewareDecision {
         jaeb::MiddlewareDecision::Continue
     }
 }
@@ -237,8 +237,8 @@ impl jaeb::TypedSyncMiddleware<EventA> for PassAll {
 #[tokio::test]
 async fn stats_report_middleware_counts() {
     let bus = EventBus::builder().build().expect("valid config");
-    let _g = bus.add_sync_middleware(PassAll).expect("global middleware");
-    let _t = bus.add_typed_sync_middleware::<EventA, _>(PassAll).expect("typed middleware");
+    let _g = bus.add_middleware::<jaeb::AnyEvent, _, _>(PassAll).expect("global middleware");
+    let _t = bus.add_middleware::<EventA, _, _>(PassAll).expect("typed middleware");
 
     let stats = bus.stats();
     assert_eq!(stats.global_middlewares, 1);

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use jaeb::{EventBus, EventBusError, MiddlewareDecision, async_handler_fn, sync_handler_fn, sync_middleware_fn, typed_sync_middleware_fn};
+use jaeb::{EventBus, EventBusError, MiddlewareDecision, async_handler_fn, middleware_fn, sync_handler_fn};
 
 #[derive(Clone)]
 struct Order {
@@ -19,13 +19,13 @@ async fn unannotated_middleware_closures_on_the_bus() {
     let seen = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&seen);
     let _ = bus
-        .add_sync_middleware(sync_middleware_fn(move |_name, _event| {
+        .add_middleware(middleware_fn::<jaeb::AnyEvent, _>(move |_event| {
             counter.fetch_add(1, Ordering::SeqCst);
             MiddlewareDecision::Continue
         }))
         .expect("global middleware");
     let _ = bus
-        .add_typed_sync_middleware(typed_sync_middleware_fn::<Order, _>(|_name, order| {
+        .add_middleware(middleware_fn::<Order, _>(|order| {
             if order.amount > 0 {
                 MiddlewareDecision::Continue
             } else {
@@ -46,8 +46,8 @@ async fn unannotated_closures_on_the_builder() {
     let handled = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&handled);
     let bus = EventBus::builder()
-        .sync_middleware(sync_middleware_fn(|_name, _event| MiddlewareDecision::Continue))
-        .typed_sync_middleware::<Order, _>(typed_sync_middleware_fn::<Order, _>(|_name, order| {
+        .middleware(middleware_fn::<jaeb::AnyEvent, _>(|_event| MiddlewareDecision::Continue))
+        .middleware::<Order, _, _>(middleware_fn::<Order, _>(|order| {
             if order.amount > 0 {
                 MiddlewareDecision::Continue
             } else {

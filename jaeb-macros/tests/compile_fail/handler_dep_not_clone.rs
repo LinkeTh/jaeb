@@ -1,5 +1,5 @@
+#![allow(deprecated)]
 use jaeb::{Dep, HandlerResult, handler};
-
 struct E;
 struct Db;
 

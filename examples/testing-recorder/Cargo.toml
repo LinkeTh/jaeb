@@ -1,0 +1,13 @@
+[package]
+name = "testing-recorder"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+jaeb = { path = "../.." }
+
+[dev-dependencies]
+# The `testing` feature adds `EventBus::record::<E>()`; enable it for tests only.
+jaeb = { path = "../..", features = ["testing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

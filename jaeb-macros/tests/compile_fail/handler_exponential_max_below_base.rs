@@ -1,5 +1,5 @@
 //! `retry_max_ms` below `retry_base_ms` should fail (every retry would wait a flat max).
-
+#![allow(deprecated)]
 use jaeb::{HandlerResult, handler};
 
 #[derive(Clone)]

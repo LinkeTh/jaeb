@@ -1,0 +1,33 @@
+pub mod summer_jaeb
+pub use summer_jaeb::CommitError
+pub use summer_jaeb::DbTransaction
+pub use summer_jaeb::event_listener
+#[non_exhaustive] pub struct summer_jaeb::JaebConfig
+pub summer_jaeb::JaebConfig::handler_timeout_ms: core::option::Option<u64>
+pub summer_jaeb::JaebConfig::max_concurrent_async: core::option::Option<usize>
+pub summer_jaeb::JaebConfig::publish_permit_timeout_ms: core::option::Option<u64>
+pub summer_jaeb::JaebConfig::shutdown_timeout_ms: core::option::Option<u64>
+impl core::default::Default for summer_jaeb::JaebConfig
+pub fn summer_jaeb::JaebConfig::default() -> Self
+impl core::fmt::Debug for summer_jaeb::JaebConfig
+pub fn summer_jaeb::JaebConfig::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl schemars::JsonSchema for summer_jaeb::JaebConfig
+pub fn summer_jaeb::JaebConfig::inline_schema() -> bool
+pub fn summer_jaeb::JaebConfig::json_schema(&mut schemars::generate::SchemaGenerator) -> schemars::schema::Schema
+pub fn summer_jaeb::JaebConfig::schema_id() -> alloc::borrow::Cow<'static, str>
+pub fn summer_jaeb::JaebConfig::schema_name() -> alloc::borrow::Cow<'static, str>
+impl summer::config::Configurable for summer_jaeb::JaebConfig
+pub fn summer_jaeb::JaebConfig::config_prefix() -> &'static str
+impl<'de> serde_core::de::Deserialize<'de> for summer_jaeb::JaebConfig
+pub fn summer_jaeb::JaebConfig::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub struct summer_jaeb::SummerJaeb
+impl summer_jaeb::SummerJaeb
+pub fn summer_jaeb::SummerJaeb::new() -> Self
+pub fn summer_jaeb::SummerJaeb::with_dependencies(self, impl core::iter::traits::collect::IntoIterator<Item = impl core::convert::Into<alloc::string::String>>) -> Self
+pub fn summer_jaeb::SummerJaeb::with_dependency(self, impl core::convert::Into<alloc::string::String>) -> Self
+impl core::default::Default for summer_jaeb::SummerJaeb
+pub fn summer_jaeb::SummerJaeb::default() -> Self
+impl summer::plugin::Plugin for summer_jaeb::SummerJaeb
+pub fn summer_jaeb::SummerJaeb::build<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 mut summer::app::AppBuilder) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = ()> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn summer_jaeb::SummerJaeb::dependencies(&self) -> alloc::vec::Vec<&str>
+pub fn summer_jaeb::SummerJaeb::name(&self) -> &str

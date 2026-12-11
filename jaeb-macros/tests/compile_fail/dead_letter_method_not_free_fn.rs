@@ -1,5 +1,5 @@
 //! Dead-letter handler on a method should fail.
-
+#![allow(deprecated)]
 use jaeb::{DeadLetter, HandlerResult, dead_letter_handler};
 
 struct Receiver;

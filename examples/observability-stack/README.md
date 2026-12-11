@@ -67,7 +67,7 @@ The app publishes a continuous mixed stream of four event types:
 | `ShipmentDispatched` | 60% of ticks | `warehouse-notify` (medium async)                             |
 | `FraudCheckFailed`   | 10% of ticks | `fraud-alert` (always fails → dead-letter)                    |
 
-Dead letters are received by `DeadLetterSink`, which increments the `jaeb.dead_letter.total` counter visible in the dashboard.
+Dead letters are logged by `DeadLetterSink`; the `eventbus.dead_letter` counter (recorded by jaeb itself with the `metrics` feature) feeds the dashboard.
 
 ## Configuration
 

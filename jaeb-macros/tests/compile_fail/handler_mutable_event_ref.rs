@@ -1,5 +1,5 @@
 //! Mutable event reference should fail.
-
+#![allow(deprecated)]
 use jaeb::{HandlerResult, handler};
 
 #[derive(Clone)]

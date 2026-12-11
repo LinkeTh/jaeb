@@ -1,4 +1,3 @@
-use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -63,16 +62,16 @@ impl SyncEventHandler<EdgeEvent> for NoOpEdge {
 
 struct PanicSyncMiddleware;
 
-impl SyncMiddleware for PanicSyncMiddleware {
-    fn process(&self, _event_name: &'static str, _event: &(dyn Any + Send + Sync)) -> MiddlewareDecision {
+impl SyncMiddleware<jaeb::AnyEvent> for PanicSyncMiddleware {
+    fn process(&self, _event: &jaeb::AnyEvent) -> MiddlewareDecision {
         panic!("sync middleware panic");
     }
 }
 
 struct PanicAsyncMiddleware;
 
-impl Middleware for PanicAsyncMiddleware {
-    async fn process(&self, _event_name: &'static str, _event: &(dyn Any + Send + Sync)) -> MiddlewareDecision {
+impl Middleware<jaeb::AnyEvent> for PanicAsyncMiddleware {
+    async fn process(&self, _event: &jaeb::AnyEvent) -> MiddlewareDecision {
         panic!("async middleware panic");
     }
 }
@@ -81,8 +80,8 @@ struct HaltOnceMiddleware {
     seen: Arc<AtomicBool>,
 }
 
-impl SyncMiddleware for HaltOnceMiddleware {
-    fn process(&self, _event_name: &'static str, _event: &(dyn Any + Send + Sync)) -> MiddlewareDecision {
+impl SyncMiddleware<jaeb::AnyEvent> for HaltOnceMiddleware {
+    fn process(&self, _event: &jaeb::AnyEvent) -> MiddlewareDecision {
         if self.seen.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             MiddlewareDecision::Reject("first blocked".to_string())
         } else {
@@ -180,7 +179,7 @@ async fn middleware_panic_is_caught() {
     let bus = EventBus::builder().build().expect("valid config");
     let count = Arc::new(AtomicUsize::new(0));
 
-    let _mw = bus.add_sync_middleware(PanicSyncMiddleware).expect("add middleware");
+    let _mw = bus.add_middleware(PanicSyncMiddleware).expect("add middleware");
     let _sub = bus
         .subscribe::<EdgeEvent, _, _>(EdgeCounter { count: Arc::clone(&count) })
         .expect("subscribe");
@@ -471,7 +470,7 @@ async fn middleware_rejects_then_accepts() {
     let count = Arc::new(AtomicUsize::new(0));
 
     let _mw = bus
-        .add_sync_middleware(HaltOnceMiddleware {
+        .add_middleware(HaltOnceMiddleware {
             seen: Arc::new(AtomicBool::new(false)),
         })
         .expect("add middleware");
@@ -495,8 +494,8 @@ async fn builder_default_values_are_sane() {
     let stats = bus.stats();
 
     assert_eq!(stats.dispatches_in_flight, 0);
-    assert_eq!(stats.total_subscriptions, 0);
-    assert!(stats.registered_event_types.is_empty());
+    assert_eq!(stats.total_subscriptions(), 0);
+    assert!(stats.subscriptions_by_event.is_empty());
 
     bus.shutdown().await.expect("shutdown");
 }

@@ -52,12 +52,30 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
-      # --workspace unifies features (examples enable metrics/trace/macros); this is the build users get by default.
+      # --workspace unifies features (examples and dev-dependencies enable metrics/trace/macros); this is the build users get by default.
       - run: cargo test -p jaeb
       - run: cargo test -p jaeb --all-features
+      - run: cargo test -p jaeb-persistence --features sqlx
     env:
       # trybuild .stderr snapshots are rustc-version specific; they run in the pinned "Compile-fail tests + MSRV" job.
       JAEB_SKIP_TRYBUILD: "1"
+
+  loom:
+    name: Concurrency models (loom)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Exhaustive interleavings of the dispatch counter, task tracker, observer store and scheduled-publish state
+      # machine (src/**/loom_tests.rs, primitives swapped in src/sync.rs).
+      - run: cargo test --release --lib loom_tests
+        env:
+          RUSTFLAGS: --cfg jaeb_loom -Dwarnings
+      # Feature-gated fields (e.g. metrics labels) change the modeled structs: check that combination too.
+      - run: cargo test --release --lib loom_tests --all-features
+        env:
+          RUSTFLAGS: --cfg jaeb_loom -Dwarnings
 
   compile-fail:
     name: Compile-fail tests + MSRV
@@ -71,6 +89,46 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p jaeb-macros -p summer-jaeb
       - run: cargo check -p jaeb -p jaeb-macros -p jaeb-macro-support -p summer-jaeb -p summer-jaeb-macros --all-features
+
+  semver:
+    name: Semver Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Baseline: latest crates.io release. Pre-1.0, so a minor bump may break the API (0.x semver rules).
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          # jaeb-persistence joins once its first release is on crates.io (there is no baseline before that).
+          package: jaeb,jaeb-macros,jaeb-macro-support,summer-jaeb,summer-jaeb-macros
+
+  public-api:
+    name: Public API snapshot
+    runs-on: ubuntu-latest
+    env:
+      # Pinned: rustdoc JSON (and its rendering) changes between nightlies; bump both together with the snapshots.
+      NIGHTLY: nightly-2026-12-10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.NIGHTLY }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-public-api@0.53.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Diff the public API against the committed snapshots
+        run: |
+          status=0
+          for pkg in jaeb summer-jaeb; do
+            snapshot=public-api.txt
+            [ "$pkg" = jaeb ] || snapshot="public-api-$pkg.txt"
+            cargo +"$NIGHTLY" public-api -p "$pkg" --all-features -ss > "$RUNNER_TEMP/$pkg.txt"
+            if ! diff -u "$snapshot" "$RUNNER_TEMP/$pkg.txt"; then
+              echo "::error file=$snapshot::The public API of $pkg changed. If intended, regenerate the snapshot with: cargo +$NIGHTLY public-api -p $pkg --all-features -ss > $snapshot (see AGENTS.md), review the diff and commit it."
+              status=1
+            fi
+          done
+          exit $status
 
   doc:
     name: Documentation

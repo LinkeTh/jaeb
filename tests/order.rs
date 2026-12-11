@@ -110,11 +110,8 @@ async fn sync_equal_order_keeps_registration_order() {
 }
 
 #[tokio::test]
-async fn subscribe_uses_default_policy_for_sync_handlers() {
-    let bus = EventBus::builder()
-        .default_subscription_policy(SubscriptionPolicy::default().with_order(-10))
-        .build()
-        .expect("valid config");
+async fn subscribe_uses_order_zero_for_sync_handlers() {
+    let bus = EventBus::builder().build().expect("valid config");
     let order = Arc::new(Mutex::new(Vec::new()));
 
     let _ = bus
@@ -205,7 +202,7 @@ async fn failing_earlier_sync_stops_later_async() {
         .expect("subscribe sync");
 
     let err = bus.publish(OrderEvent).await.expect_err("sync failure must propagate");
-    assert!(matches!(err, jaeb::EventBusError::HandlerFailed { .. }), "unexpected error: {err}");
+    assert!(matches!(err, jaeb::EventBusError::HandlerFailed(_)), "unexpected error: {err}");
     bus.shutdown().await.expect("shutdown");
 
     assert!(order.lock().expect("lock order").is_empty(), "later-ordered async listener must not run");
@@ -230,7 +227,7 @@ async fn earlier_async_runs_despite_failing_sync() {
         .expect("subscribe async");
 
     let err = bus.publish(OrderEvent).await.expect_err("sync failure must propagate");
-    assert!(matches!(err, jaeb::EventBusError::HandlerFailed { .. }), "unexpected error: {err}");
+    assert!(matches!(err, jaeb::EventBusError::HandlerFailed(_)), "unexpected error: {err}");
     bus.shutdown().await.expect("shutdown");
 
     assert_eq!(*order.lock().expect("lock order"), vec![1]);
@@ -274,7 +271,7 @@ async fn mixed_lower_order_runs_first() {
         .expect("subscribe sync 1");
 
     let err = bus.publish(OrderEvent).await.expect_err("sync failure must propagate");
-    assert!(matches!(err, jaeb::EventBusError::HandlerFailed { .. }), "unexpected error: {err}");
+    assert!(matches!(err, jaeb::EventBusError::HandlerFailed(_)), "unexpected error: {err}");
     bus.shutdown().await.expect("shutdown");
 
     // Sync 1 runs inline before async 2 is spawned; sync 4 (after the failure) never runs.
@@ -328,7 +325,7 @@ async fn mixed_equal_order_keeps_registration_order() {
         .expect("subscribe sync 4");
 
     let err = bus.publish(OrderEvent).await.expect_err("sync failure must propagate");
-    assert!(matches!(err, jaeb::EventBusError::HandlerFailed { .. }), "unexpected error: {err}");
+    assert!(matches!(err, jaeb::EventBusError::HandlerFailed(_)), "unexpected error: {err}");
     bus.shutdown().await.expect("shutdown");
 
     // Listeners registered before the failing one run (in registration order); those after it do not.

@@ -1,5 +1,5 @@
 //! Type and const generics are rejected up front (lifetimes are fine).
-
+#![allow(deprecated)]
 use jaeb::{HandlerResult, dead_letter_handler, handler, DeadLetter};
 
 #[derive(Clone)]

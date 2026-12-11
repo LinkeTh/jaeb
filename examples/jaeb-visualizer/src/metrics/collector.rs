@@ -113,6 +113,6 @@ pub async fn run_sampler(state: Arc<Mutex<VisualizationState>>, bus: jaeb::Event
         let mut s = state.lock().expect("viz state lock poisoned");
         s.bus_in_flight_async = stats.in_flight_async;
         s.bus_dispatches_in_flight = stats.dispatches_in_flight;
-        s.bus_total_subscriptions = stats.total_subscriptions;
+        s.bus_total_subscriptions = stats.total_subscriptions();
     }
 }

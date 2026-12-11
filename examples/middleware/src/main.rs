@@ -1,11 +1,12 @@
 //! Middleware: global and typed pre-dispatch filtering.
 //!
-//! Global middleware sees every published event (not the dead letters the bus delivers). Typed middleware only runs for its
-//! target event type. Rejection short-circuits the pipeline.
+//! Global middleware (a middleware for `AnyEvent`) sees every published event (not the dead letters the bus delivers).
+//! Typed middleware (for one event type `E`) only runs for its target event type. Rejection short-circuits the pipeline.
+//!
+//! The optional `after` hook runs once the dispatch has ended (listeners done or stopped), in reverse
+//! registration order, on every middleware that let the event through: a place for timing and outcome logging.
 
-use std::any::Any;
-
-use jaeb::{EventBus, EventBusError, HandlerResult, MiddlewareDecision, SyncEventHandler, SyncMiddleware, TypedSyncMiddleware};
+use jaeb::{AnyEvent, EventBus, EventBusError, HandlerResult, MiddlewareDecision, PublishOutcome, SyncEventHandler, SyncMiddleware};
 
 // ── Events ──────────────────────────────────────────────────────────────
 
@@ -25,18 +26,33 @@ struct Metric {
 /// Global: logs every event that passes through the bus.
 struct LogAllMiddleware;
 
-impl SyncMiddleware for LogAllMiddleware {
-    fn process(&self, event_name: &'static str, _event: &(dyn Any + Send + Sync)) -> MiddlewareDecision {
-        println!("[middleware] global: saw event {event_name}");
+impl SyncMiddleware<AnyEvent> for LogAllMiddleware {
+    fn process(&self, event: &AnyEvent) -> MiddlewareDecision {
+        println!("[middleware] global: saw event {}", event.name());
         MiddlewareDecision::Continue
+    }
+
+    /// Runs after the dispatch, also when a later middleware rejected the event. Async listener
+    /// results are not included (`async_spawned` counts the tasks); use `publish_and_wait` for those.
+    fn after(&self, event: &AnyEvent, outcome: &PublishOutcome<'_>) {
+        let result = match outcome.result {
+            Ok(()) => "ok".to_string(),
+            Err(err) => format!("err: {err}"),
+        };
+        println!(
+            "[middleware] after {}: {result} (async spawned: {}, took {:?})",
+            event.name(),
+            outcome.async_spawned,
+            outcome.elapsed
+        );
     }
 }
 
 /// Typed: rejects non-VIP orders.
 struct VipOnlyMiddleware;
 
-impl TypedSyncMiddleware<Order> for VipOnlyMiddleware {
-    fn process(&self, _event_name: &'static str, event: &Order) -> MiddlewareDecision {
+impl SyncMiddleware<Order> for VipOnlyMiddleware {
+    fn process(&self, event: &Order) -> MiddlewareDecision {
         if event.vip {
             MiddlewareDecision::Continue
         } else {
@@ -69,10 +85,8 @@ impl SyncEventHandler<Metric> for MetricHandler {
 async fn main() {
     let bus = EventBus::builder().build().expect("valid config");
 
-    let _ = bus.add_sync_middleware(LogAllMiddleware).expect("add global middleware failed");
-    let _ = bus
-        .add_typed_sync_middleware::<Order, _>(VipOnlyMiddleware)
-        .expect("add typed middleware failed");
+    let _ = bus.add_middleware(LogAllMiddleware).expect("add global middleware failed");
+    let _ = bus.add_middleware(VipOnlyMiddleware).expect("add typed middleware failed");
 
     let _ = bus.subscribe::<Order, _, _>(OrderHandler).expect("subscribe failed");
     let _ = bus.subscribe::<Metric, _, _>(MetricHandler).expect("subscribe failed");

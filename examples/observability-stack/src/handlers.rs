@@ -127,7 +127,7 @@ impl SyncEventHandler<DeadLetter> for DeadLetterSink {
         // (metrics feature) when a dead letter is created -- no manual counter needed.
 
         tracing::warn!(
-            event = dl.event_name,
+            event = dl.event.name(),
             handler = dl.handler_name,
             attempts = dl.attempts,
             error = %dl.error,

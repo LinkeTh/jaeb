@@ -1,15 +1,17 @@
-//! Minimal publish/subscribe with one async `EventHandler` and two `SyncEventHandler`s.
+//! Minimal publish/subscribe with one async `EventHandler`, two `SyncEventHandler`s and two closures.
 //!
 //! Sync and async listeners of one event type share a single order per publish:
 //! lower `order` runs first (like Spring `@Order`, default 0; ties keep registration order).
 //! Sync listeners run inline; async listeners are spawned when their turn comes.
+//!
+//! Closures work too: a sync closure takes `&E`, an async closure takes `E` by value (a clone, so it needs `E: Clone`).
 
 use jaeb::{EventBus, EventHandler, HandlerResult, SubscriptionPolicy, SyncEventHandler};
 
 // ── Events ──────────────────────────────────────────────────────────────
 
-// No `Clone` needed: events are `Arc`-shared (only async closure handlers require `Clone`).
-#[derive(Debug)]
+// Events are `Arc`-shared; `Clone` is only needed for the async closure below.
+#[derive(Clone, Debug)]
 struct UserCreated {
     id: u32,
     name: &'static str,
@@ -51,13 +53,24 @@ async fn main() {
     let bus = EventBus::builder().build().expect("valid config");
 
     // Registered out of order on purpose: `order` decides who runs first.
-    let _ = bus
-        .subscribe_with_policy::<UserCreated, _, _>(AuditLog, SubscriptionPolicy::default().with_order(10))
+    // `subscribe_with_policy` takes the whole policy: start from `SubscriptionPolicy::default()`.
+    bus.subscribe_with_policy::<UserCreated, _, _>(AuditLog, SubscriptionPolicy::default().with_order(10))
         .expect("subscribe failed");
-    let _ = bus.subscribe::<UserCreated, _, _>(SendWelcomeEmail).expect("subscribe failed"); // default order 0
-    let _ = bus
-        .subscribe_with_policy::<UserCreated, _, _>(ValidateUser, SubscriptionPolicy::default().with_order(-10))
+    bus.subscribe::<UserCreated, _, _>(SendWelcomeEmail).expect("subscribe failed"); // default order 0
+    bus.subscribe_with_policy::<UserCreated, _, _>(ValidateUser, SubscriptionPolicy::default().with_order(-10))
         .expect("subscribe failed");
+
+    // Closures (default order 0): sync takes `&UserCreated`, async takes a `UserCreated` clone.
+    bus.subscribe(|event: &UserCreated, _bus: &EventBus| -> HandlerResult {
+        println!("sync closure: user {}", event.id);
+        Ok(())
+    })
+    .expect("subscribe sync closure failed");
+    bus.subscribe(|event: UserCreated, _bus: EventBus| async move {
+        println!("async closure: user {}", event.name);
+        Ok(())
+    })
+    .expect("subscribe async closure failed");
 
     // Returns once the sync listeners are done. The async listener is spawned at its turn (order 0),
     // so its output may appear after the order-10 sync listener.

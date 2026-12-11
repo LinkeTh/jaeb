@@ -1,5 +1,5 @@
+#![allow(deprecated)]
 use jaeb::{EventBus, HandlerResult, handler};
-
 struct E;
 
 #[handler]

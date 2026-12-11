@@ -1,5 +1,5 @@
 //! `dead_letter` on a sync handler has no effect and should fail.
-
+#![allow(deprecated)]
 use jaeb::{HandlerResult, handler};
 
 #[derive(Clone)]

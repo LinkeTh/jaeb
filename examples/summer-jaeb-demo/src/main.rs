@@ -77,7 +77,8 @@ impl Plugin for DbPoolPlugin {
 
 /// Async listener with state injection: reacts to a new order being placed.
 /// The `Component<DbPool>` parameter is automatically resolved from summer's
-/// component registry at listener registration time.
+/// component registry at listener registration time and lent by reference
+/// on every event (`db` is a `&DbPool`).
 #[event_listener(retries = 2, retry_strategy = "fixed", retry_base_ms = 500, dead_letter = true)]
 async fn on_order_placed(event: &OrderPlacedEvent, Component(db): Component<DbPool>) -> HandlerResult {
     db.log_order(event.order_id);
@@ -95,13 +96,12 @@ fn on_order_shipped(event: &OrderShippedEvent) -> HandlerResult {
 }
 
 /// Dead-letter listener: logs events that failed all retry attempts.
-/// Must be sync — the macro enforces this because `subscribe_dead_letters`
-/// requires `SyncEventHandler`. The `DeadLetter` event type is auto-detected,
+/// May be sync or async. The `DeadLetter` event type is auto-detected,
 /// so `subscribe_dead_letters()` is used instead of `subscribe()`.
 #[event_listener(name = "dead_letter")]
 fn on_dead_letter(event: &DeadLetter) -> HandlerResult {
     warn!(
-        event = event.event_name,
+        event = event.event.name(),
         subscription = %event.subscription_id,
         attempts = event.attempts,
         error = %event.error,

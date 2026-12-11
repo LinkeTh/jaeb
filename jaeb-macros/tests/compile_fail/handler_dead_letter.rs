@@ -1,5 +1,5 @@
 //! `#[handler]` on DeadLetter should fail.
-
+#![allow(deprecated)]
 use jaeb::{DeadLetter, HandlerResult, handler};
 
 #[handler]

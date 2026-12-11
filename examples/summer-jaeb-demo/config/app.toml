@@ -1,5 +1,5 @@
 [jaeb]
-handler_timeout_secs = 5
+handler_timeout_ms = 5000
 
 [web]
 port = 8080

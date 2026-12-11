@@ -1,11 +1,12 @@
 use std::any::TypeId;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::error::EventBusError;
-use crate::registry::dispatch::IN_DISPATCH;
-use crate::registry::{DispatchContext, dispatch_with_snapshot};
+use crate::registry::dispatch::{AsyncTaskScope, DispatchChain, IN_DISPATCH};
+use crate::registry::{AsyncWaiter, DispatchContext, dispatch_with_snapshot};
 use crate::types::Event;
 
 use super::EventBus;
@@ -27,15 +28,13 @@ impl EventBus {
     /// spawned keep running. No dead letter is emitted for a failing sync listener.
     ///
     /// Events with no registered listeners (and no global middleware) are
-    /// dropped without allocating; this is logged as a debug-level `publish.no_listener` event, or a
-    /// WARN when the type is a wrapper such as `Arc<X>` or `Box<X>` (its own event type: listeners of
-    /// `X` never see it).
+    /// dropped without allocating; this is logged as a debug-level `publish.no_listener` event.
     ///
     /// # Errors
     ///
     /// - [`EventBusError::Stopped`] — the bus has been shut down.
-    /// - [`EventBusError::InvalidConfig`] with [`ConfigError::ReferenceEventType`](crate::ConfigError::ReferenceEventType)
-    ///   — `E` is a reference type (`&X`); publish the owned `X`.
+    /// - [`EventBusError::UnsupportedEventType`] — `E` is a reference type (`&X`), publish the owned `X`; or an
+    ///   `Arc<X>` / `Box<X>`, use [`publish_arc`](Self::publish_arc) or publish `*boxed`; or [`AnyEvent`](crate::AnyEvent).
     /// - [`EventBusError::MiddlewareRejected`] — a middleware rejected the event.
     /// - [`EventBusError::MiddlewarePanicked`] — a middleware panicked.
     /// - [`EventBusError::HandlerFailed`] — a sync listener failed terminally.
@@ -46,8 +45,157 @@ impl EventBus {
     {
         // After the stopped check, so a stopped bus reports `Stopped` for every event type.
         let _dispatch = self.begin_dispatch()?;
-        super::subscribe::reject_reference_event::<E>()?;
-        self.dispatch_accepted(event).await
+        super::subscribe::reject_unsupported_event_type::<E>()?;
+        self.dispatch_accepted(Arc::new(event), None).await
+    }
+
+    /// Publish an already `Arc`-shared event as `E`, without copying it.
+    ///
+    /// Dispatches exactly like [`publish`](Self::publish): listeners of `E` (not of `Arc<E>`, which is
+    /// rejected as an event type) receive it. Events are `Arc`-shared internally anyway, so this only
+    /// skips the wrapping; `E` needs no `Clone`.
+    ///
+    /// ```rust
+    /// use std::sync::Arc;
+    /// use jaeb::{EventBus, HandlerResult};
+    ///
+    /// struct Report { rows: Vec<u64> }
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), jaeb::EventBusError> {
+    /// let bus = EventBus::builder().build()?;
+    /// let _sub = bus.subscribe(|r: &Report, _: &EventBus| -> HandlerResult { assert_eq!(r.rows.len(), 3); Ok(()) })?;
+    /// let report = Arc::new(Report { rows: vec![1, 2, 3] });
+    /// bus.publish_arc(Arc::clone(&report)).await?;
+    /// # bus.shutdown().await
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Same as [`publish`](Self::publish).
+    #[must_use = "publish_arc returns a Future that must be awaited, and a Result that should not be discarded"]
+    pub async fn publish_arc<E>(&self, event: Arc<E>) -> Result<(), EventBusError>
+    where
+        E: Event,
+    {
+        let _dispatch = self.begin_dispatch()?;
+        super::subscribe::reject_unsupported_event_type::<E>()?;
+        self.dispatch_accepted(event, None).await
+    }
+
+    /// Publish an event like [`publish`](Self::publish), then wait until every async
+    /// listener task this publish spawned has finished, including its retries and the
+    /// delivery of its [`DeadLetter`](crate::DeadLetter) (if enabled).
+    ///
+    /// Dispatch is exactly that of `publish` (middleware, order, conditions, backpressure,
+    /// [`publish_permit_timeout`](crate::EventBusBuilder::publish_permit_timeout)). Only this
+    /// publish's own listener tasks are awaited: not other publishes running concurrently, and
+    /// not follow-up events those listeners publish. Listeners skipped by their condition or
+    /// dropped by their [`max_concurrent`](crate::SubscriptionPolicy::max_concurrent) limit
+    /// were never spawned and are not failures. There is no deadline of its own: a hanging
+    /// listener is bounded by its `timeout` / the bus `handler_timeout`.
+    ///
+    /// If `publish` itself fails (a sync listener fails terminally, a middleware rejects the
+    /// event, ...), the async listeners spawned before the failure are still awaited and then
+    /// that error is returned; their own failures are then only logged and dead-lettered as usual.
+    ///
+    /// Dropping the returned future stops the waiting only: the spawned listeners keep running
+    /// as after `publish`.
+    ///
+    /// # Errors
+    ///
+    /// Everything [`publish`](Self::publish) returns, plus:
+    /// - [`EventBusError::AsyncHandlersFailed`] — at least one async listener failed terminally
+    ///   (after its retries); the others still ran to completion.
+    /// - [`EventBusError::ShutdownTimeout`] — a timed-out [`shutdown`](Self::shutdown) aborted
+    ///   one of the awaited listener tasks. If the timeout hits while this publish is still dispatching
+    ///   (waiting for a permit), `publish`'s [`EventBusError::Stopped`] is returned instead.
+    /// - [`EventBusError::WouldDeadlock`]
+    ///   — called from inside an async listener of this bus (or code it awaits, such as an async
+    ///   middleware of a nested publish) while
+    ///   [`max_concurrent_async`](crate::EventBusBuilder::max_concurrent_async) is set: the
+    ///   listener holds a permit while waiting for tasks that need one, which can deadlock.
+    ///   Without the limit this is allowed. Also when a listener of this publish waits for a
+    ///   [`max_concurrent`](crate::SubscriptionPolicy::max_concurrent) slot ([`WhenFull::Wait`](crate::WhenFull::Wait))
+    ///   that the calling task holds (e.g. a listener waiting on its own event type, or a dead-letter listener
+    ///   on the failed listener's type), or that a `publish_and_wait` caller waiting for this task holds; the
+    ///   listeners spawned before it are still awaited.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use jaeb::{EventBus, EventBusError, EventHandler, HandlerResult};
+    ///
+    /// struct Import { rows: u32 }
+    ///
+    /// struct Indexer;
+    ///
+    /// impl EventHandler<Import> for Indexer {
+    ///     async fn handle(&self, event: &Import, _bus: &EventBus) -> HandlerResult {
+    ///         if event.rows == 0 {
+    ///             return Err("nothing to index".into());
+    ///         }
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), EventBusError> {
+    /// let bus = EventBus::builder().build()?;
+    /// let _sub = bus.subscribe(Indexer)?;
+    ///
+    /// // Returns once `Indexer` has finished.
+    /// bus.publish_and_wait(Import { rows: 10 }).await?;
+    ///
+    /// match bus.publish_and_wait(Import { rows: 0 }).await {
+    ///     Err(EventBusError::AsyncHandlersFailed { failures, .. }) => assert_eq!(failures.len(), 1),
+    ///     other => panic!("expected AsyncHandlersFailed, got {other:?}"),
+    /// }
+    /// bus.shutdown().await
+    /// # }
+    /// ```
+    #[must_use = "publish_and_wait returns a Future that must be awaited, and a Result that should not be discarded"]
+    pub async fn publish_and_wait<E>(&self, event: E) -> Result<(), EventBusError>
+    where
+        E: Event,
+    {
+        let dispatch = self.begin_dispatch()?;
+        super::subscribe::reject_unsupported_event_type::<E>()?;
+        // The marker survives awaited nested dispatches, so their async middleware is caught too.
+        if self.inner.async_limit.is_some() && AsyncTaskScope::current_is(self.id()) {
+            return Err(EventBusError::WouldDeadlock);
+        }
+        let (tx, mut outcomes) = tokio::sync::mpsc::unbounded_channel();
+        let waiter = AsyncWaiter {
+            tx,
+            spawned: AtomicUsize::new(0),
+        };
+        let dispatched = self.dispatch_accepted(Arc::new(event), Some(&waiter)).await;
+        // The dispatch is over; the spawned tasks are tracked (and drained by shutdown) on their own.
+        drop(dispatch);
+        let spawned = waiter.spawned.into_inner();
+        drop(waiter.tx);
+
+        // Ends once every task's sender is gone: reported, or dropped by a shutdown-timeout abort.
+        let mut reported = 0;
+        let mut failures = Vec::new();
+        while let Some((index, failure)) = outcomes.recv().await {
+            reported += 1;
+            failures.extend(failure.map(|failure| (index, failure)));
+        }
+        dispatched?;
+        if reported < spawned {
+            return Err(EventBusError::ShutdownTimeout);
+        }
+        if failures.is_empty() {
+            return Ok(());
+        }
+        failures.sort_unstable_by_key(|(index, _)| *index);
+        Err(EventBusError::AsyncHandlersFailed {
+            event_name: std::any::type_name::<E>(),
+            failures: failures.into_iter().map(|(_, failure)| failure).collect(),
+        })
     }
 
     /// Publish an event from code that cannot `.await`, such as a
@@ -78,7 +226,7 @@ impl EventBus {
     /// # Errors
     ///
     /// Returns [`EventBusError::Stopped`] if the bus no longer accepts events, or
-    /// [`EventBusError::InvalidConfig`] if `E` is a reference type; the event is dropped. Failures of the detached publish itself (a failing sync
+    /// [`EventBusError::UnsupportedEventType`] if `E` is a reference type or a wrapper; the event is dropped. Failures of the detached publish itself (a failing sync
     /// listener, a middleware rejection) are not returned: they are logged as
     /// `publish_detached.failed`.
     ///
@@ -117,11 +265,11 @@ impl EventBus {
     {
         // Taken before returning `Ok`, so shutdown's dispatch drain waits for this publish.
         let dispatch = self.begin_owned_dispatch()?;
-        super::subscribe::reject_reference_event::<E>()?;
+        super::subscribe::reject_unsupported_event_type::<E>()?;
         let bus = self.clone();
         let task = async move {
             let _dispatch = dispatch;
-            if let Err(err) = bus.dispatch_accepted(event).await {
+            if let Err(err) = bus.dispatch_accepted(Arc::new(event), None).await {
                 tracing::error!(event = std::any::type_name::<E>(), error = %err, "publish_detached.failed");
             }
         };
@@ -137,31 +285,16 @@ impl EventBus {
         }
     }
 
-    async fn dispatch_accepted<E>(&self, event: E) -> Result<(), EventBusError>
+    pub(super) async fn dispatch_accepted<E>(&self, event: Arc<E>, waiter: Option<&AsyncWaiter>) -> Result<(), EventBusError>
     where
         E: Event,
     {
-        let snapshot = self.inner.snapshot.load_full();
-        let slot = snapshot.by_type.get(&TypeId::of::<E>());
-        if slot.is_none() {
-            let event_name = std::any::type_name::<E>();
-            // `Arc<X>` / `Box<X>` is its own event type: listeners of `X` never see it, so say so loudly.
-            // Match the path's last segment: the `type_name` prefix (`alloc::sync::`, ...) is not stable across toolchains.
-            let inner = event_name.split_once('<').and_then(|(path, rest)| {
-                let wrapper = path.rsplit("::").next() == Some("Arc") || path.rsplit("::").next() == Some("Box");
-                wrapper.then(|| rest.strip_suffix('>')).flatten()
-            });
-            match inner {
-                Some(inner) => warn!(
-                    event = event_name,
-                    inner_type = inner,
-                    hint = "publishing a wrapper type; listeners subscribe the inner type",
-                    "publish.no_listener"
-                ),
-                None => debug!(event = event_name, "publish.no_listener"),
-            }
-        }
-        if slot.is_none() && snapshot.global_middlewares.is_empty() {
+        // A guard, not `load_full`: no refcount traffic on the shared snapshot per publish. Held for one dispatch
+        // only (a swap meanwhile pays the guard's debt; past 8 per thread, arc-swap falls back to a full load).
+        let snapshot = self.inner.snapshot.load();
+        let slot = snapshot.slot_for(TypeId::of::<E>());
+        if slot.is_none() && snapshot.global_middlewares.is_empty() && self.inner.waiters.is_empty() {
+            debug!(event = std::any::type_name::<E>(), "publish.no_listener");
             // `run_middlewares` counts every other publish; this one never reaches it.
             #[cfg(feature = "metrics")]
             metrics::counter!("eventbus.publish", "event" => std::any::type_name::<E>()).increment(1);
@@ -170,16 +303,18 @@ impl EventBus {
 
         let dispatch_ctx = DispatchContext {
             bus: self,
+            waiter,
             #[cfg(feature = "trace")]
             parent_span: tracing::Span::current(),
         };
         let dispatch = dispatch_with_snapshot(
             snapshot.as_ref(),
             slot.map(AsRef::as_ref),
-            Arc::new(event),
+            event,
             std::any::type_name::<E>(),
             &dispatch_ctx,
         );
-        IN_DISPATCH.scope(self.id(), dispatch).await
+        // Keep the ids of enclosing dispatches (of other buses) awaiting this one: they are still in flight.
+        IN_DISPATCH.scope(DispatchChain::enter(self.id()), dispatch).await
     }
 }

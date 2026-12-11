@@ -102,7 +102,7 @@ async fn sync_handler_single_attempt_on_failure() {
         .expect("subscribe");
 
     let err = bus.publish(Job).await.expect_err("sync failure propagates");
-    assert!(matches!(err, jaeb::EventBusError::HandlerFailed { attempts: 1, .. }), "got {err:?}");
+    assert!(matches!(err, jaeb::EventBusError::HandlerFailed(ref f) if f.attempts == 1), "got {err:?}");
     bus.shutdown().await.expect("shutdown");
 
     // Default policy has no retries: the sync handler runs exactly once.
@@ -291,72 +291,6 @@ async fn retry_no_strategy_uses_default_delay() {
     assert!(elapsed >= Duration::from_millis(200), "expected >= 200ms, got {elapsed:?}");
 }
 
-#[test]
-fn retry_strategy_delay_for_attempt_fixed() {
-    let strategy = RetryStrategy::Fixed(Duration::from_millis(42));
-    assert_eq!(strategy.delay_for_attempt(0), Duration::from_millis(42));
-    assert_eq!(strategy.delay_for_attempt(1), Duration::from_millis(42));
-    assert_eq!(strategy.delay_for_attempt(10), Duration::from_millis(42));
-}
-
-#[test]
-fn retry_strategy_delay_for_attempt_exponential() {
-    let strategy = RetryStrategy::Exponential {
-        base: Duration::from_millis(10),
-        max: Duration::from_millis(100),
-    };
-    assert_eq!(strategy.delay_for_attempt(0), Duration::from_millis(10)); // 10 * 2^0
-    assert_eq!(strategy.delay_for_attempt(1), Duration::from_millis(20)); // 10 * 2^1
-    assert_eq!(strategy.delay_for_attempt(2), Duration::from_millis(40)); // 10 * 2^2
-    assert_eq!(strategy.delay_for_attempt(3), Duration::from_millis(80)); // 10 * 2^3
-    assert_eq!(strategy.delay_for_attempt(4), Duration::from_millis(100)); // capped at max
-    assert_eq!(strategy.delay_for_attempt(10), Duration::from_millis(100)); // still capped
-}
-
-#[test]
-fn retry_strategy_delay_for_attempt_jitter_bounded() {
-    let strategy = RetryStrategy::ExponentialWithJitter {
-        base: Duration::from_millis(10),
-        max: Duration::from_millis(100),
-    };
-    // Run several attempts and verify each is bounded.
-    for attempt in 0..10 {
-        let delay = strategy.delay_for_attempt(attempt);
-        let exp_cap = std::cmp::min(
-            Duration::from_millis(10).saturating_mul(1u32.checked_shl(attempt as u32).unwrap_or(u32::MAX)),
-            Duration::from_millis(100),
-        );
-        assert!(delay <= exp_cap, "attempt {attempt}: {delay:?} > cap {exp_cap:?}");
-    }
-}
-
-#[tokio::test]
-async fn default_policy_with_retries_is_rejected() {
-    fn never(_: &(dyn std::error::Error + Send + Sync)) -> bool {
-        false
-    }
-    for policy in [
-        SubscriptionPolicy::default().with_max_retries(1),
-        SubscriptionPolicy::default().with_retry_strategy(RetryStrategy::Fixed(Duration::from_millis(1))),
-        SubscriptionPolicy::default().with_retry_if(never),
-    ] {
-        let err = EventBus::builder()
-            .default_subscription_policy(policy)
-            .build()
-            .expect_err("retry settings in the default policy must be rejected");
-        assert!(
-            matches!(
-                err,
-                jaeb::EventBusError::InvalidConfig {
-                    error: jaeb::ConfigError::RetryInDefaultPolicy,
-                    ..
-                }
-            ),
-            "got {err:?}"
-        );
-    }
-}
-
 struct FailTwiceSync {
     attempts: Arc<AtomicUsize>,
 }
@@ -403,17 +337,6 @@ async fn sync_handler_retries_then_succeeds_without_dead_letter() {
 
     bus.shutdown().await.expect("shutdown");
     assert_eq!(dead_letters.load(Ordering::SeqCst), 0);
-}
-
-#[test]
-fn jitter_with_huge_delays_does_not_overflow() {
-    let strategy = RetryStrategy::ExponentialWithJitter {
-        base: Duration::MAX,
-        max: Duration::MAX,
-    };
-    for attempt in [0, 1, 64] {
-        assert!(strategy.delay_for_attempt(attempt) <= Duration::MAX);
-    }
 }
 
 #[test]

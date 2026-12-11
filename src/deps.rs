@@ -89,13 +89,12 @@ impl Deps {
     ///
     /// # Errors
     ///
-    /// Returns [`EventBusError::MissingDependency`] when no value of type `T`
-    /// has been registered. The error message includes the type name for
+    /// Returns [`EventBusError::InvalidConfig`] with [`ConfigError::MissingDependency`](crate::ConfigError::MissingDependency)
+    /// when no value of type `T` has been registered. The error message includes the type name for
     /// diagnostics.
     pub fn get_required<T: Send + Sync + 'static>(&self) -> Result<&T, EventBusError> {
-        self.get::<T>().ok_or_else(|| EventBusError::MissingDependency {
-            type_name: type_name::<T>().to_owned(),
-        })
+        self.get::<T>()
+            .ok_or_else(|| crate::ConfigError::MissingDependency { type_name: type_name::<T>() }.into())
     }
 }
 
@@ -120,29 +119,25 @@ impl std::fmt::Debug for Deps {
     }
 }
 
-/// Newtype wrapper used in `#[handler]` function signatures to declare a
-/// handler dependency.
+/// Newtype wrapper used in `#[handler]` / `#[dead_letter_handler]` function signatures to declare a
+/// handler dependency: `Dep(name): Dep<MyType>` resolves `MyType` from [`Deps`] at build time.
 ///
-/// When the `macros` feature is enabled and a handler function accepts
-/// parameters of the form `Dep(name): Dep<MyType>`, the generated descriptor
-/// will resolve `MyType` from [`Deps`] at build time and inject it into the
-/// handler.
-///
-/// You can also use `Dep<T>` in manual `HandlerDescriptor` implementations to
-/// make the injection contract explicit:
-///
-/// ```rust
-/// use jaeb::{Dep, Deps};
-/// use std::sync::Arc;
-///
-/// struct Mailer;
-///
-/// fn uses_dep(dep: Dep<Arc<Mailer>>) {
-///     let _mailer: &Arc<Mailer> = &*dep;
-/// }
-/// ```
+/// Deprecated with those macros (removed before 1.0): a handler struct holds its dependencies as fields,
+/// resolved from [`Deps`] in a [`HandlerDescriptor`](crate::HandlerDescriptor) if needed.
+#[deprecated(
+    since = "0.8.0",
+    note = "`Dep<T>` only serves the deprecated `#[handler]` / `#[dead_letter_handler]` macros: hold dependencies as handler struct fields (resolve them from `Deps` in a `HandlerDescriptor`)"
+)]
+#[doc(hidden)]
 pub struct Dep<T>(pub T);
 
+/// `Dep<T>` for the parameter types the deprecated macros generate; not deprecated itself, so those
+/// signatures add no warning beyond the macro's own.
+#[doc(hidden)]
+#[allow(deprecated)]
+pub type __MacroDep<T> = Dep<T>;
+
+#[allow(deprecated)]
 impl<T> Deref for Dep<T> {
     type Target = T;
 
@@ -151,6 +146,7 @@ impl<T> Deref for Dep<T> {
     }
 }
 
+#[allow(deprecated)]
 impl<T: std::fmt::Debug> std::fmt::Debug for Dep<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Dep").field(&self.0).finish()
@@ -181,7 +177,10 @@ mod tests {
         struct Baz;
         let deps = Deps::new();
         match deps.get_required::<Baz>() {
-            Err(EventBusError::MissingDependency { type_name: name, .. }) => {
+            Err(EventBusError::InvalidConfig {
+                error: crate::ConfigError::MissingDependency { type_name: name, .. },
+                ..
+            }) => {
                 assert!(name.contains("Baz"), "expected type name in error, got: {name}");
             }
             other => panic!("expected MissingDependency, got {other:?}"),
@@ -205,6 +204,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn dep_deref() {
         let d = Dep(99u32);
         assert_eq!(*d, 99u32);

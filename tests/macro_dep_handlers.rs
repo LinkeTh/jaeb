@@ -3,6 +3,7 @@
 //!
 //! Each test verifies that the macro-generated code correctly resolves
 //! dependencies at build time and passes them to the handler function.
+#![allow(deprecated)] // the standalone macros are deprecated; still tested until removed.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -134,7 +135,10 @@ async fn missing_dep_returns_error_at_build_time() {
         .build();
 
     match result {
-        Err(EventBusError::MissingDependency { type_name: name, .. }) => {
+        Err(EventBusError::InvalidConfig {
+            error: jaeb::ConfigError::MissingDependency { type_name: name, .. },
+            ..
+        }) => {
             assert!(name.contains("MissingDep"), "expected MissingDep in error, got: {name}");
         }
         other => panic!("expected MissingDependency, got: {other:?}"),
@@ -202,7 +206,7 @@ async fn sync_handler_macro_supports_retries_and_async_supports_order() {
     bus.shutdown().await.expect("shutdown");
 }
 
-// ── Policy attrs override only what they name; the rest is the bus default ──
+// ── Policy attrs override only what they name; the rest is `SubscriptionPolicy::default()` ──
 
 #[handler(order = 1)]
 async fn ordered_failing_handler(_event: &OrderEvent, Dep(counter): Dep<Counter>) -> HandlerResult {
@@ -211,11 +215,10 @@ async fn ordered_failing_handler(_event: &OrderEvent, Dep(counter): Dep<Counter>
 }
 
 #[tokio::test]
-async fn policy_attr_keeps_bus_default_dead_letter() {
+async fn policy_attr_keeps_default_dead_letter() {
     let counter = Counter(Arc::new(AtomicUsize::new(0)));
 
     let bus = EventBus::builder()
-        .default_subscription_policy(SubscriptionPolicy::new().with_dead_letter(false))
         .handler(OrderedFailingHandlerHandler)
         .dead_letter(DlWithDepHandler)
         .deps(Deps::new().insert(counter.clone()))
@@ -227,8 +230,8 @@ async fn policy_attr_keeps_bus_default_dead_letter() {
 
     assert_eq!(
         counter.get(),
-        1,
-        "order-only handler must keep the default dead_letter = false (one attempt, no dead letter)"
+        2,
+        "order-only handler must keep the default dead_letter = true (one attempt, one dead letter)"
     );
 }
 
@@ -302,6 +305,47 @@ async fn dead_letter_handler_with_dep_is_invoked() {
     bus.shutdown().await.expect("shutdown");
 
     assert_eq!(counter.get(), 1, "dead-letter handler with dep should have been invoked once");
+}
+
+// ── async dead_letter_handler ────────────────────────────────────────────────
+
+#[dead_letter_handler]
+async fn async_dl_with_dep(_event: &DeadLetter, Dep(counter): Dep<Counter>) -> HandlerResult {
+    tokio::task::yield_now().await;
+    counter.inc();
+    Ok(())
+}
+
+static ASYNC_DL_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+#[dead_letter_handler(name = "async_dl")]
+async fn async_dl_no_dep(_event: &DeadLetter) -> HandlerResult {
+    tokio::task::yield_now().await;
+    ASYNC_DL_CALLS.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tokio::test]
+async fn async_dead_letter_handlers_are_invoked() {
+    let counter = Counter(Arc::new(AtomicUsize::new(0)));
+
+    let bus = EventBus::builder()
+        .handler(AlwaysFails)
+        .dead_letter(AsyncDlWithDepHandler)
+        .dead_letter(AsyncDlNoDepHandler)
+        .deps(Deps::new().insert(counter.clone()))
+        .build()
+        .expect("build should succeed");
+
+    bus.publish(OrderEvent { id: 6 }).await.expect("publish");
+    bus.shutdown().await.expect("shutdown");
+
+    assert_eq!(counter.get(), 1, "async dead-letter handler with dep should have been invoked once");
+    assert_eq!(
+        ASYNC_DL_CALLS.load(Ordering::SeqCst),
+        1,
+        "async dead-letter handler should have been invoked once"
+    );
 }
 
 // ── No-dep handler path is unchanged ─────────────────────────────────────────
@@ -551,6 +595,40 @@ async fn handler_timeout_ms_attribute_times_out_listener() {
     assert_eq!(errors.len(), 1, "expected one dead letter, got {errors:?}");
     assert!(errors[0].contains("timed out after 10ms"), "unexpected error: {}", errors[0]);
     bus.shutdown().await.expect("shutdown");
+}
+
+// ── max_concurrent / when_full reach the policy ──────────────────────────────
+
+#[handler(max_concurrent = 2, when_full = "drop")]
+async fn limited_drop(_event: &OrderEvent) -> HandlerResult {
+    Ok(())
+}
+
+#[handler(max_concurrent = 2)]
+async fn limited_wait(_event: &OrderEvent) -> HandlerResult {
+    Ok(())
+}
+
+#[tokio::test]
+async fn handler_when_full_attribute_sets_policy() {
+    let bus = EventBus::builder()
+        .handler(LimitedDropHandler)
+        .handler(LimitedWaitHandler)
+        .build()
+        .expect("build");
+    let stats = bus.stats();
+    let policies: Vec<_> = stats
+        .listeners_for::<OrderEvent>()
+        .iter()
+        .map(|h| (h.name, h.policy.max_concurrent, h.policy.when_full))
+        .collect();
+    assert_eq!(
+        policies,
+        vec![
+            (Some("limited_drop"), Some(2), jaeb::WhenFull::Drop),
+            (Some("limited_wait"), Some(2), jaeb::WhenFull::Wait)
+        ]
+    );
 }
 
 // ── Exponential retry strategies ─────────────────────────────────────────────

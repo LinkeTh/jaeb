@@ -156,8 +156,8 @@ async fn closure_and_struct_handler_same_event_type() {
 async fn typed_middleware_rejects_closure_handler() {
     struct RejectPing;
 
-    impl jaeb::TypedSyncMiddleware<Ping> for RejectPing {
-        fn process(&self, _event_name: &'static str, _event: &Ping) -> jaeb::MiddlewareDecision {
+    impl jaeb::SyncMiddleware<Ping> for RejectPing {
+        fn process(&self, _event: &Ping) -> jaeb::MiddlewareDecision {
             jaeb::MiddlewareDecision::Reject("blocked ping".to_string())
         }
     }
@@ -165,7 +165,7 @@ async fn typed_middleware_rejects_closure_handler() {
     let bus = EventBus::builder().build().expect("valid config");
     let count = Arc::new(AtomicUsize::new(0));
 
-    let _typed = bus.add_typed_sync_middleware::<Ping, _>(RejectPing).expect("add typed middleware");
+    let _typed = bus.add_middleware::<Ping, _, _>(RejectPing).expect("add typed middleware");
 
     let count_for_handler = Arc::clone(&count);
     let _sub = bus
@@ -193,30 +193,15 @@ async fn async_closure_taking_a_reference_is_rejected() {
     let err = bus
         .subscribe(|_e: &RefProbe, _bus: EventBus| async move { Ok(()) })
         .expect_err("a reference event type must be rejected");
-    assert!(
-        matches!(
-            err,
-            jaeb::EventBusError::InvalidConfig {
-                error: jaeb::ConfigError::ReferenceEventType { .. },
-                ..
-            }
-        ),
-        "got {err:?}"
-    );
+    assert!(matches!(err, jaeb::EventBusError::UnsupportedEventType { .. }), "got {err:?}");
     assert!(err.to_string().contains("|e: "), "message names the fix: {err}");
 
     static PROBE: RefProbe = RefProbe;
     let err = bus.publish(&PROBE).await.expect_err("publishing a reference is rejected too");
-    assert!(
-        matches!(
-            err,
-            jaeb::EventBusError::InvalidConfig {
-                error: jaeb::ConfigError::ReferenceEventType { .. },
-                ..
-            }
-        ),
-        "got {err:?}"
-    );
-    assert!(matches!(bus.publish_detached(&PROBE), Err(jaeb::EventBusError::InvalidConfig { .. })));
+    assert!(matches!(err, jaeb::EventBusError::UnsupportedEventType { .. }), "got {err:?}");
+    assert!(matches!(
+        bus.publish_detached(&PROBE),
+        Err(jaeb::EventBusError::UnsupportedEventType { .. })
+    ));
     bus.shutdown().await.expect("shutdown");
 }

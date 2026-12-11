@@ -1,5 +1,5 @@
 //! bus parameter on dead-letter handler should fail.
-
+#![allow(deprecated)]
 use jaeb::{DeadLetter, EventBus, HandlerResult, dead_letter_handler};
 
 #[dead_letter_handler]

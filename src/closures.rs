@@ -1,10 +1,9 @@
 //! Identity helpers that let rustc infer closure parameter types.
 //!
-//! `bus.subscribe(..)` and `add_*middleware(..)` take any handler or middleware type, so a closure
+//! `bus.subscribe(..)` and `add_middleware(..)` take any handler or middleware type, so a closure
 //! passed to them directly gets no expected signature and needs annotated parameters. Passing it
 //! through one of these functions supplies the `Fn` signature, so `|event, bus| ..` just works.
 
-use std::any::Any;
 use std::future::Future;
 
 use crate::bus::EventBus;
@@ -12,43 +11,31 @@ use crate::error::HandlerResult;
 use crate::middleware::MiddlewareDecision;
 use crate::types::Event;
 
-/// A sync global middleware closure with inferred parameter types.
+/// A sync middleware closure for event type `E` (global with `E = `[`AnyEvent`](crate::AnyEvent)), with an
+/// inferred parameter type.
+///
+/// Name the event type with a turbofish: `middleware_fn::<Order, _>(|order| ..)`.
 ///
 /// ```
-/// use jaeb::{EventBus, MiddlewareDecision, sync_middleware_fn};
-///
-/// let bus = EventBus::builder()
-///     .sync_middleware(sync_middleware_fn(|_event_name, _event| MiddlewareDecision::Continue))
-///     .build()
-///     .expect("build bus");
-/// ```
-pub fn sync_middleware_fn<F>(f: F) -> F
-where
-    F: Fn(&'static str, &(dyn Any + Send + Sync)) -> MiddlewareDecision + Send + Sync + 'static,
-{
-    f
-}
-
-/// A sync typed middleware closure for event type `E`, with inferred parameter types.
-///
-/// Name the event type with a turbofish: `typed_sync_middleware_fn::<Order, _>(|event_name, order| ..)`.
-///
-/// ```
-/// use jaeb::{EventBus, MiddlewareDecision, typed_sync_middleware_fn};
+/// use jaeb::{AnyEvent, EventBus, MiddlewareDecision, middleware_fn};
 ///
 /// struct Order { amount: u64 }
 ///
 /// let bus = EventBus::builder()
-///     .typed_sync_middleware(typed_sync_middleware_fn::<Order, _>(|_event_name, order| {
+///     .middleware(middleware_fn::<AnyEvent, _>(|event| {
+///         println!("publishing {}", event.name());
+///         MiddlewareDecision::Continue
+///     }))
+///     .middleware(middleware_fn::<Order, _>(|order| {
 ///         if order.amount > 0 { MiddlewareDecision::Continue } else { MiddlewareDecision::Reject("empty order".into()) }
 ///     }))
 ///     .build()
 ///     .expect("build bus");
 /// ```
-pub fn typed_sync_middleware_fn<E, F>(f: F) -> F
+pub fn middleware_fn<E, F>(f: F) -> F
 where
     E: Event,
-    F: Fn(&'static str, &E) -> MiddlewareDecision + Send + Sync + 'static,
+    F: Fn(&E) -> MiddlewareDecision + Send + Sync + 'static,
 {
     f
 }

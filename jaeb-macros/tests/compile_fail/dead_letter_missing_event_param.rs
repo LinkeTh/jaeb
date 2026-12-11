@@ -1,5 +1,5 @@
 //! Missing dead-letter event parameter should fail.
-
+#![allow(deprecated)]
 use jaeb::{HandlerResult, dead_letter_handler};
 
 #[dead_letter_handler]

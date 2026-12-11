@@ -1,5 +1,6 @@
 //! Macro edge cases: raw-identifier function names, shadowed prelude names in the
 //! caller's scope, and `Dep` bindings named like the generated code's locals.
+#![allow(deprecated)] // the standalone macros are deprecated; still tested until removed.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

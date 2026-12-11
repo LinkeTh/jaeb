@@ -99,6 +99,8 @@ async fn async_closure_handler_can_publish_to_bus() {
 
 #[cfg(feature = "macros")]
 mod macro_tests {
+    #![allow(deprecated)] // `#[handler]` is deprecated; still tested until removed.
+
     use super::*;
     use jaeb::handler;
 

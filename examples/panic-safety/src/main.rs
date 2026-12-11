@@ -46,7 +46,7 @@ async fn main() {
 
     // This sync handler panics — the bus catches it and reports it to the publisher.
     match bus.publish(Boom).await {
-        Err(err @ EventBusError::HandlerFailed { .. }) => {
+        Err(err @ EventBusError::HandlerFailed(_)) => {
             // The cause is the error's `source()`, not part of its message.
             let cause = std::error::Error::source(&err).expect("HandlerFailed has a source");
             println!("publish reported: {err}: {cause}");

@@ -1,0 +1,5 @@
+error: `condition` is not supported on dead-letter handlers: they use a fixed subscription policy; only `name` is allowed
+ --> tests/compile_fail/dead_letter_condition.rs:9:23
+  |
+9 | #[dead_letter_handler(condition = only_orders)]
+  |                       ^^^^^^^^^

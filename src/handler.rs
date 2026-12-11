@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::bus::WeakEventBus;
 use crate::deps::Deps;
 use crate::error::{EventBusError, HandlerResult};
-use crate::registry::{ErasedAsyncHandlerFn, ErasedSyncHandlerFn, EventType, ListenerEntry, ListenerKind};
+use crate::registry::{ErasedAsyncHandlerFn, ErasedConditionFn, ErasedSyncHandlerFn, EventType, ListenerEntry, ListenerKind};
 use crate::subscription::Subscription;
 use crate::types::{Event, SubscriptionId, SubscriptionPolicy};
 
@@ -56,9 +56,23 @@ pub trait EventHandler<E: Event>: Send + Sync + 'static {
     /// Defaults to the handler's type name without its module path (`OrderAuditor`),
     /// or the function name for a plain `fn` item; closures have no name. A
     /// [`SubscriptionPolicy::name`](crate::SubscriptionPolicy::name) overrides it, and the
-    /// standalone `#[handler]` macro (feature `macros`) names it after the function.
+    /// deprecated standalone `#[handler]` macro (feature `macros`) names it after the function.
     fn name(&self) -> Option<&'static str> {
         short_type_name(std::any::type_name::<Self>())
+    }
+
+    /// Decide whether this listener handles `event` at all, like Spring's `@EventListener(condition = ..)`.
+    ///
+    /// Called at dispatch time in the listener's [`order`](crate::SubscriptionPolicy::order) slot, before the
+    /// listener is spawned or takes any concurrency permit. `false` skips the event for this listener only:
+    /// no task, no retries, no dead letter, not counted as an invocation or as dropped. A panic here
+    /// counts as a panic of [`handle`](Self::handle) for this event (terminal failure, dead letter if enabled).
+    ///
+    /// Defaults to `true`. Closures get a condition via [`Conditional`]; the deprecated `#[handler]` macro via
+    /// `condition = path::to_fn`.
+    fn condition(&self, event: &E) -> bool {
+        let _ = event;
+        true
     }
 }
 
@@ -114,6 +128,88 @@ pub trait SyncEventHandler<E: Event>: Send + Sync + 'static {
     fn name(&self) -> Option<&'static str> {
         short_type_name(std::any::type_name::<Self>())
     }
+
+    /// Decide whether this listener handles `event` at all, like Spring's `@EventListener(condition = ..)`.
+    ///
+    /// Called in the listener's [`order`](crate::SubscriptionPolicy::order) slot; `false` skips the event for
+    /// this listener only (not an invocation: no retries, no error). A panic here counts as a panic of
+    /// [`handle`](Self::handle): `publish` returns
+    /// [`EventBusError::HandlerFailed`](crate::EventBusError::HandlerFailed) and later listeners do not run.
+    /// Also honored for dead-letter listeners (e.g. to filter on `dead_letter.event.name()`).
+    ///
+    /// Defaults to `true`. See [`EventHandler::condition`].
+    fn condition(&self, event: &E) -> bool {
+        let _ = event;
+        true
+    }
+}
+
+/// Wraps a handler with a condition: the listener skips events for which `condition` returns `false`.
+///
+/// Mainly for closures, which cannot override [`EventHandler::condition`] /
+/// [`SyncEventHandler::condition`]. A wrapped struct handler keeps its own condition (both must pass)
+/// and its [`name`](EventHandler::name).
+///
+/// ```
+/// use jaeb::{Conditional, EventBus, HandlerResult};
+///
+/// struct Order { amount: u64 }
+///
+/// let bus = EventBus::builder().build().expect("build bus");
+/// bus.subscribe(Conditional::new(
+///     |order: &Order, _: &EventBus| -> HandlerResult { println!("big order: {}", order.amount); Ok(()) },
+///     |order: &Order| order.amount >= 1_000,
+/// ))
+/// .expect("subscribe");
+/// ```
+pub struct Conditional<H, P> {
+    handler: H,
+    condition: P,
+}
+
+impl<H, P> Conditional<H, P> {
+    /// Wrap `handler` so it only receives events for which `condition` returns `true`.
+    pub const fn new(handler: H, condition: P) -> Self {
+        Self { handler, condition }
+    }
+}
+
+impl<E, H, P> EventHandler<E> for Conditional<H, P>
+where
+    E: Event,
+    H: EventHandler<E>,
+    P: Fn(&E) -> bool + Send + Sync + 'static,
+{
+    fn handle(&self, event: &E, bus: &crate::bus::EventBus) -> impl Future<Output = HandlerResult> + Send {
+        self.handler.handle(event, bus)
+    }
+
+    fn name(&self) -> Option<&'static str> {
+        self.handler.name()
+    }
+
+    fn condition(&self, event: &E) -> bool {
+        (self.condition)(event) && self.handler.condition(event)
+    }
+}
+
+impl<E, H, P> SyncEventHandler<E> for Conditional<H, P>
+where
+    E: Event,
+    H: SyncEventHandler<E>,
+    P: Fn(&E) -> bool + Send + Sync + 'static,
+{
+    fn handle(&self, event: &E, bus: &crate::bus::EventBus) -> HandlerResult {
+        self.handler.handle(event, bus)
+    }
+
+    fn name(&self) -> Option<&'static str> {
+        self.handler.name()
+    }
+
+    fn condition(&self, event: &E) -> bool {
+        (self.condition)(event) && self.handler.condition(event)
+    }
 }
 
 /// Last top-level path segment without generics: `app::Auditor<T>` -> `Auditor`, `<app::Foo as app::Tr>::m` -> `m`.
@@ -146,31 +242,41 @@ fn short_type_name(full: &'static str) -> Option<&'static str> {
     (!segment.is_empty() && segment != "{{closure}}" && !boxed_dyn).then_some(segment)
 }
 
-/// Marker type that selects **async struct** dispatch for [`IntoHandler`].
-///
-/// Used as the `Mode` type parameter when a struct implementing
-/// [`EventHandler<E>`] is passed to a `subscribe_*` method.
+/// Marker type that selects **async** dispatch for [`IntoHandler`] (and
+/// [`IntoMiddleware`](crate::IntoMiddleware)): the `Mode` of an [`EventHandler<E>`] / `Middleware<E>`.
+/// Always inferred; nameable only for a fully spelled-out turbofish.
+#[doc(hidden)]
 pub struct AsyncMode;
-/// Marker type that selects **sync struct** dispatch for [`IntoHandler`].
-///
-/// Used as the `Mode` type parameter when a struct implementing
-/// [`SyncEventHandler<E>`] is passed to a `subscribe_*` method.
+/// Marker type that selects **sync** dispatch for [`IntoHandler`] (and
+/// [`IntoMiddleware`](crate::IntoMiddleware)): the `Mode` of a [`SyncEventHandler<E>`] / `SyncMiddleware<E>`.
+/// Always inferred; nameable only for a fully spelled-out turbofish.
+#[doc(hidden)]
 pub struct SyncMode;
+
+pub(crate) mod sealed {
+    /// Seals [`IntoHandler`](crate::IntoHandler): only the blanket impls over the handler traits exist.
+    pub trait Handler<E, Mode> {}
+    /// Seals [`IntoMiddleware`](crate::IntoMiddleware): only the blanket impls over the middleware traits exist.
+    pub trait Middleware<E, Mode> {}
+}
+
+impl<E: Event, H: EventHandler<E>> sealed::Handler<E, AsyncMode> for H {}
+impl<E: Event, H: SyncEventHandler<E>> sealed::Handler<E, SyncMode> for H {}
 
 /// Type-erases a concrete handler into the internal representation
 /// expected by the bus registry.
 ///
 /// This trait is implemented for:
-/// - Types implementing [`EventHandler<E>`] (selects [`AsyncMode`]), including
+/// - Types implementing [`EventHandler<E>`] (`Mode = AsyncMode`), including
 ///   `Fn(E, EventBus) -> impl Future<Output = HandlerResult>` closures / function pointers.
-/// - Types implementing [`SyncEventHandler<E>`] (selects [`SyncMode`]), including
+/// - Types implementing [`SyncEventHandler<E>`] (`Mode = SyncMode`), including
 ///   `Fn(&E, &EventBus) -> HandlerResult` closures / function pointers.
 ///
 /// The `Mode` type parameter is inferred by the compiler from the concrete
 /// handler type; callers never need to name it explicitly.
 ///
-/// You do not need to implement this trait manually — it is a blanket
-/// implementation over [`EventHandler`] and [`SyncEventHandler`].
+/// It is sealed: it cannot be implemented outside jaeb, only through its blanket
+/// implementations over [`EventHandler`] and [`SyncEventHandler`].
 #[allow(private_interfaces)]
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a jaeb event handler",
@@ -178,7 +284,7 @@ pub struct SyncMode;
     note = "a closure that fails here may only lack argument type annotations: write `|e: &E, bus: &EventBus|` (sync) or `|e: E, bus: EventBus|` (async), or wrap it: `jaeb::sync_handler_fn::<E, _>(|e, bus| ..)` / `jaeb::async_handler_fn::<E, _, _>(|e, bus| async move {{ .. }})`",
     note = "only async closures take the event by value and need `E: Clone`"
 )]
-pub trait IntoHandler<E: Event, Mode> {
+pub trait IntoHandler<E: Event, Mode>: sealed::Handler<E, Mode> {
     #[doc(hidden)]
     fn into_handler(self, id: SubscriptionId, subscription_policy: SubscriptionPolicy, bus: WeakEventBus) -> ListenerEntry;
 }
@@ -192,6 +298,9 @@ where
     fn into_handler(self, id: SubscriptionId, subscription_policy: SubscriptionPolicy, bus: WeakEventBus) -> ListenerEntry {
         let name = self.name();
         let handler = Arc::new(self);
+        let for_condition = Arc::clone(&handler);
+        // A mismatched type is passed through, so `handle` reports the mismatch as an error.
+        let condition: ErasedConditionFn = Arc::new(move |event| event.downcast_ref::<E>().is_none_or(|e| for_condition.condition(e)));
         let typed_fn: ErasedAsyncHandlerFn = Arc::new(move |event: EventType| {
             let handler = Arc::clone(&handler);
             let bus = bus.upgrade();
@@ -205,9 +314,11 @@ where
         ListenerEntry {
             id,
             kind: ListenerKind::Async(typed_fn),
+            condition,
             subscription_policy,
             name,
             limit: None,
+            wildcard: false,
             // Placeholder: `subscribe_internal` (the only caller) sets the real label after applying the policy name.
             #[cfg(feature = "metrics")]
             metrics_label: metrics::SharedString::const_str(""),
@@ -221,21 +332,26 @@ where
     E: Event,
     H: SyncEventHandler<E>,
 {
-    fn into_handler(self, id: SubscriptionId, subscription_policy: SubscriptionPolicy, bus: WeakEventBus) -> ListenerEntry {
+    // `_bus` is unused: dispatch passes the (strong) bus to every call, so none is upgraded per call.
+    fn into_handler(self, id: SubscriptionId, subscription_policy: SubscriptionPolicy, _bus: WeakEventBus) -> ListenerEntry {
         let name = self.name();
         let handler = Arc::new(self);
-        let typed_fn: ErasedSyncHandlerFn = Arc::new(move |event: &(dyn std::any::Any + Send + Sync)| {
+        let for_condition = Arc::clone(&handler);
+        let condition: ErasedConditionFn = Arc::new(move |event| event.downcast_ref::<E>().is_none_or(|e| for_condition.condition(e)));
+        let typed_fn: ErasedSyncHandlerFn = Arc::new(move |event: &(dyn std::any::Any + Send + Sync), bus: &crate::EventBus| {
             let Some(event) = event.downcast_ref::<E>() else {
                 return Err("event type mismatch".into());
             };
-            handler.handle(event, &bus.upgrade()?)
+            handler.handle(event, bus)
         });
         ListenerEntry {
             id,
             kind: ListenerKind::Sync(typed_fn),
+            condition,
             subscription_policy,
             name,
             limit: None,
+            wildcard: false,
             // Placeholder: `subscribe_internal` (the only caller) sets the real label after applying the policy name.
             #[cfg(feature = "metrics")]
             metrics_label: metrics::SharedString::const_str(""),
@@ -279,8 +395,8 @@ where
 ///
 /// # Manual implementation
 ///
-/// You rarely need to implement this by hand — the `#[handler]` macro (feature
-/// `macros`) generates the implementation automatically. A manual implementation
+/// Implement it to build a handler from dependencies in [`Deps`] at build time (the
+/// deprecated `#[handler]` macro, feature `macros`, generated it). An implementation
 /// looks like:
 ///
 /// ```rust
@@ -321,8 +437,8 @@ pub trait HandlerDescriptor: Send + Sync + 'static {
 /// [`EventBusBuilder::dead_letter`](crate::EventBusBuilder::dead_letter) — is
 /// a **compile-time error**.
 ///
-/// Dead-letter handlers must be **synchronous** (implement
-/// [`SyncEventHandler<DeadLetter>`](crate::SyncEventHandler)). The `dead_letter`
+/// Dead-letter handlers may be sync or async ([`SyncEventHandler<DeadLetter>`](crate::SyncEventHandler)
+/// or [`EventHandler<DeadLetter>`](crate::EventHandler)). The `dead_letter`
 /// flag on their subscription policy is forced to `false` to prevent infinite
 /// recursion.
 ///

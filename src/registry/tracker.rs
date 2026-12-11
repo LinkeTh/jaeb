@@ -1,9 +1,10 @@
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
+
+use crate::sync::{AtomicBool, AtomicUsize, Notify, Ordering};
 
 pub(crate) struct AsyncTaskTracker {
     in_flight: AtomicUsize,
@@ -38,12 +39,7 @@ impl AsyncTaskTracker {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if self.rejecting_new_tasks.load(Ordering::Acquire) {
-            return false;
-        }
-
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
-        let guard = InFlightGuard(Arc::clone(self));
+        let Some(guard) = self.track() else { return false };
         // `wait_for` checks the current value first, so a task spawned after cancellation stops immediately.
         let mut cancel = self.cancel.subscribe();
         tokio::spawn(async move {
@@ -55,6 +51,15 @@ impl AsyncTaskTracker {
             }
         });
         true
+    }
+
+    /// Count a new task as in flight, unless shutdown timed out; the guard releases it.
+    fn track(self: &Arc<Self>) -> Option<InFlightGuard> {
+        if self.rejecting_new_tasks.load(Ordering::Acquire) {
+            return None;
+        }
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        Some(InFlightGuard(Arc::clone(self)))
     }
 
     pub(crate) fn in_flight(&self) -> usize {
@@ -140,3 +145,6 @@ mod tests {
         assert_eq!(tracker.in_flight(), 0, "in_flight should return to 0 after cancellation");
     }
 }
+
+#[cfg(all(test, jaeb_loom))]
+mod loom_tests;

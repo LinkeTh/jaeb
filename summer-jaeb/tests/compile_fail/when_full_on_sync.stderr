@@ -1,0 +1,5 @@
+error: `when_full` has no effect on sync handlers: they run inline, one per publish; remove `when_full` (or make the handler async)
+ --> tests/compile_fail/when_full_on_sync.rs:9:38
+  |
+9 | #[event_listener(max_concurrent = 1, when_full = "drop")]
+  |                                      ^^^^^^^^^

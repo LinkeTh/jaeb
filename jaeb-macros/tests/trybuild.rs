@@ -1,4 +1,4 @@
-//! Compile-fail tests for the `#[handler]` and `#[dead_letter_handler]` proc macros.
+//! Compile-fail and pass tests for the `#[handler]` and `#[dead_letter_handler]` proc macros.
 //!
 //! These tests verify that incorrect usage produces clear, actionable
 //! compiler diagnostics rather than cryptic errors from generated code.
@@ -11,4 +11,5 @@ fn compile_fail() {
     }
     let t = trybuild::TestCases::new();
     t.compile_fail("tests/compile_fail/*.rs");
+    t.pass("tests/pass/*.rs");
 }

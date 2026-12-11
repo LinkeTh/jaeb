@@ -12,23 +12,23 @@ use crate::validate::StateParam;
 
 /// `EventHandler<E>`/`SyncEventHandler<E>` impl for `__JaebListener`. Generated names are
 /// `__jaeb_*`/`__Jaeb*` so they cannot shadow user functions or types. Each state param is
-/// passed as `Component(Clone::clone(&self.field))`.
+/// lent as `Component(&self.field)` (the kept function's params are rewritten to `Component<&T>`).
 pub(crate) fn gen_handler_impl(
     is_async: bool,
     event_ty: &Type,
     fn_name: &Ident,
     state_params: &[StateParam],
-    listener_name: Option<&str>,
+    attrs: &PolicyAttrs,
     bus_pos: Option<usize>,
 ) -> TokenStream2 {
     let args = state_params
         .iter()
         .map(|sp| {
             let name = &sp.name;
-            quote! { ::summer::extractor::Component(::core::clone::Clone::clone(&self.#name)) }
+            quote! { ::summer::extractor::Component(&self.#name) }
         })
         .collect();
-    jaeb_macro_support::gen_handler_impl(is_async, quote! { __JaebListener }, event_ty, fn_name, args, listener_name, bus_pos)
+    jaeb_macro_support::gen_handler_impl(is_async, quote! { __JaebListener }, event_ty, fn_name, args, attrs, bus_pos)
 }
 
 // ── Subscribe call generation ────────────────────────────────────────────────
@@ -37,7 +37,7 @@ pub(crate) fn gen_handler_impl(
 pub(crate) fn gen_subscribe_call(event_ty: &Type, is_dead_letter: bool, attrs: &PolicyAttrs, fn_name_str: &str, has_state: bool) -> TokenStream2 {
     let handler_expr = if has_state {
         // State resolved at register-time, construct the listener with fields
-        quote! { handler }
+        quote! { __jaeb_handler }
     } else {
         quote! { __JaebListener }
     };
@@ -45,15 +45,15 @@ pub(crate) fn gen_subscribe_call(event_ty: &Type, is_dead_letter: bool, attrs: &
     let subscribe_msg = format!("summer-jaeb: failed to subscribe listener '{fn_name_str}'");
 
     if is_dead_letter {
-        // DeadLetter listeners always use subscribe_dead_letters (sync only)
+        // DeadLetter listeners always use subscribe_dead_letters (sync or async)
         quote! {
-            let _sub = bus.subscribe_dead_letters(#handler_expr)
+            let _sub = __jaeb_bus.subscribe_dead_letters(#handler_expr)
                 .expect(#subscribe_msg);
         }
     } else {
         let policy = attrs.gen_subscription_policy();
         quote! {
-            let _sub = bus.subscribe_with_policy::<#event_ty, _, _>(#handler_expr, #policy)
+            let _sub = __jaeb_bus.subscribe_with_policy::<#event_ty, _, _>(#handler_expr, #policy)
                 .expect(#subscribe_msg);
         }
     }
@@ -71,8 +71,8 @@ pub(crate) fn gen_stateless_structs(subscribe_call: &TokenStream2, handler_trait
     };
 
     let registrar_struct = quote! {
-        impl ::summer_jaeb::TypedListenerRegistrar for __JaebListener {
-            fn register(&self, bus: &::jaeb::EventBus, _app: &::summer::app::AppBuilder) {
+        impl ::summer_jaeb::_private::TypedListenerRegistrar for __JaebListener {
+            fn register(&self, __jaeb_bus: &::jaeb::EventBus, _: &::summer::app::AppBuilder) {
                 #subscribe_call
             }
         }
@@ -80,7 +80,7 @@ pub(crate) fn gen_stateless_structs(subscribe_call: &TokenStream2, handler_trait
 
     let inventory_submit = quote! {
         ::summer_jaeb::_private::inventory::submit! {
-            &__JaebListener as &dyn ::summer_jaeb::TypedListenerRegistrar
+            &__JaebListener as &dyn ::summer_jaeb::_private::TypedListenerRegistrar
         }
     };
 
@@ -104,8 +104,8 @@ pub(crate) fn gen_stateful_structs(
         })
         .collect();
 
-    // Fields are initialised inline: a `let` per component would let a binding
-    // named `app`/`bus` shadow the parameters used by later fields and the subscribe call.
+    // `__jaeb_*` locals: a plain `app`/`bus`/`handler` would capture a user path spliced
+    // into the subscribe call (e.g. `retry_if = handler`).
     let field_inits: Vec<TokenStream2> = state_params
         .iter()
         .map(|sp| {
@@ -113,7 +113,7 @@ pub(crate) fn gen_stateful_structs(
             let ty = &sp.inner_ty;
             let err_msg = format!("summer-jaeb: missing component {} for listener '{}'", quote! { #ty }, fn_name_str);
             quote! {
-                #name: ::summer::plugin::ComponentRegistry::get_component::<#ty>(app).expect(#err_msg)
+                #name: ::summer::plugin::ComponentRegistry::get_component::<#ty>(__jaeb_app).expect(#err_msg)
             }
         })
         .collect();
@@ -127,9 +127,9 @@ pub(crate) fn gen_stateful_structs(
     let registrar_struct = quote! {
         struct __JaebRegistrar;
 
-        impl ::summer_jaeb::TypedListenerRegistrar for __JaebRegistrar {
-            fn register(&self, bus: &::jaeb::EventBus, app: &::summer::app::AppBuilder) {
-                let handler = __JaebListener { #(#field_inits,)* };
+        impl ::summer_jaeb::_private::TypedListenerRegistrar for __JaebRegistrar {
+            fn register(&self, __jaeb_bus: &::jaeb::EventBus, __jaeb_app: &::summer::app::AppBuilder) {
+                let __jaeb_handler = __JaebListener { #(#field_inits,)* };
                 #subscribe_call
             }
         }
@@ -137,7 +137,7 @@ pub(crate) fn gen_stateful_structs(
 
     let inventory_submit = quote! {
         ::summer_jaeb::_private::inventory::submit! {
-            &__JaebRegistrar as &dyn ::summer_jaeb::TypedListenerRegistrar
+            &__JaebRegistrar as &dyn ::summer_jaeb::_private::TypedListenerRegistrar
         }
     };
 

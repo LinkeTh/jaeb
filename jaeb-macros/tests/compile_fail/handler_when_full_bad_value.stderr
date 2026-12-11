@@ -1,0 +1,5 @@
+error: expected one of: "wait", "drop"
+ --> tests/compile_fail/handler_when_full_bad_value.rs:8:43
+  |
+8 | #[handler(max_concurrent = 1, when_full = "block")]
+  |                                           ^^^^^^^

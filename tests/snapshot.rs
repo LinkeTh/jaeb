@@ -180,7 +180,7 @@ async fn lazy_type_slot_registration() {
     let _ = bus.subscribe(AlphaSyncCounter(Arc::clone(&count))).expect("subscribe alpha");
 
     let stats = bus.stats();
-    assert_eq!(stats.registered_event_types.len(), 1, "only one event type should have a slot");
+    assert_eq!(stats.subscriptions_by_event.len(), 1, "only one event type should have a slot");
 
     // Publishing Beta should be a no-op (no slot exists for it).
     bus.publish(Beta(1)).await.expect("publish beta");
@@ -188,7 +188,7 @@ async fn lazy_type_slot_registration() {
     // Stats should still show only one event type.
     let stats = bus.stats();
     assert_eq!(
-        stats.registered_event_types.len(),
+        stats.subscriptions_by_event.len(),
         1,
         "publishing to an unregistered type should not create a slot"
     );
@@ -207,16 +207,16 @@ async fn type_slot_cleanup_on_empty() {
     let sub = bus.subscribe(AlphaSyncCounter(Arc::clone(&count))).expect("subscribe");
 
     let stats = bus.stats();
-    assert_eq!(stats.total_subscriptions, 1);
-    assert_eq!(stats.registered_event_types.len(), 1, "slot should exist for Alpha");
+    assert_eq!(stats.total_subscriptions(), 1);
+    assert_eq!(stats.subscriptions_by_event.len(), 1, "slot should exist for Alpha");
 
     // Unsubscribe the only listener — slot becomes empty.
     let removed = sub.unsubscribe().expect("unsubscribe");
     assert!(removed, "unsubscribe should return true");
 
     let stats = bus.stats();
-    assert_eq!(stats.total_subscriptions, 0);
-    assert_eq!(stats.registered_event_types.len(), 0, "empty slot should be cleaned up");
+    assert_eq!(stats.total_subscriptions(), 0);
+    assert_eq!(stats.subscriptions_by_event.len(), 0, "empty slot should be cleaned up");
 
     bus.shutdown().await.expect("shutdown");
 }
@@ -263,8 +263,8 @@ async fn multiple_listeners_share_type_slot() {
 
     // Despite two subscriptions, there should be only one event type registered.
     let stats = bus.stats();
-    assert_eq!(stats.total_subscriptions, 2, "both listeners should be counted");
-    assert_eq!(stats.registered_event_types.len(), 1, "both should share a single type slot");
+    assert_eq!(stats.total_subscriptions(), 2, "both listeners should be counted");
+    assert_eq!(stats.subscriptions_by_event.len(), 1, "both should share a single type slot");
 
     bus.publish(Alpha(5)).await.expect("publish");
     bus.shutdown().await.expect("shutdown");

@@ -5,6 +5,215 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.8.0] - 2026-12-11
+
+Upgrading from 0.7: see [MIGRATION.md](MIGRATION.md).
+
+### Added
+
+- Conditional listeners, like Spring's `@EventListener(condition = ..)`: a provided `EventHandler::condition` /
+  `SyncEventHandler::condition` (default `true`) lets a listener skip an event; `Conditional::new(handler, |e: &E| ..)`
+  adds one to closures; `#[handler(condition = path)]` / `#[event_listener(condition = path)]` take a `fn(&E) -> bool`
+  (compile error on dead-letter handlers). The condition runs in the listener's `order` slot, before an async listener
+  is spawned or takes a `max_concurrent_async` permit or `max_concurrent` slot. A skip is not an invocation: no retries,
+  metrics, dead letter or `handler.dropped`, only a `handler.skipped` trace event with the `trace` feature. A panicking
+  condition fails the listener like a panicking handler. Dead-letter listeners honour `condition()` too.
+  Note: a handler type that also implements another in-scope trait with a `condition` method may need
+  fully qualified calls (`EventHandler::condition(&h, e)`) at its own call sites.
+- `WhenFull` (`Wait`, the default, or `Drop`) and `SubscriptionPolicy::with_when_full`; the `when_full = "wait" | "drop"`
+  attribute on `#[handler]` / `#[event_listener]` (async-only, requires `max_concurrent`). `stats()` reports it for async
+  listeners. See the `max_concurrent` entry under Changed.
+- Opt-in `EventBusBuilder::publish_permit_timeout(d)` (summer-jaeb: `publish_permit_timeout_ms`): a `publish` that waits
+  longer than `d` for a `max_concurrent_async` permit or a listener's `max_concurrent` slot fails with
+  `EventBusError::PermitTimeout { event_name, timeout }` (logged as `publish.permit_timeout`) instead of hanging; the
+  waiting listener and every later one for that event are skipped. This breaks permit cycles the bus cannot see, such as
+  a handler awaiting a spawned task or an actor that publishes to the same bus while every permit is held.
+- `EventBus::publish_and_wait(event)`: dispatches like `publish`, then waits until every async listener task that publish
+  spawned has finished (retries and dead-letter delivery included; not follow-up publishes or other publishes). Returns
+  `EventBusError::AsyncHandlersFailed { event_name, failures: Vec<HandlerFailure> }` (dispatch order) if any failed
+  terminally; condition-skipped and `WhenFull::Drop`-dropped listeners are not failures. A `publish` error such as
+  `HandlerFailed` is returned after the already-spawned listeners finish, `ShutdownTimeout` if a timed-out shutdown
+  aborted one of them. It fails at once with `EventBusError::WouldDeadlock` instead of hanging when called inside an
+  async listener of the same bus while `max_concurrent_async` is set, or when it needs a `max_concurrent` slot the
+  calling task (or a `publish_and_wait` caller up the chain) holds.
+- `EventBus::next::<E>()` returns a `NextEvent<E>` future resolving to the next published `E` as `Arc<E>` (no
+  `E: Clone`). It is registered when called, so `let f = bus.next::<E>(); bus.publish(e).await?; f.await?` never misses
+  the event. It sees only events that pass middleware, gets them before every listener regardless of `order`, takes
+  exactly one event and is not counted in `stats()`. Dropping it unregisters it; `shutdown` or dropping the bus resolves
+  it to `Err(EventBusError::Stopped)`. Works for `DeadLetter` too.
+- `EventBus::stream::<E>()` / `stream_with_capacity(n)` (`EventBus::DEFAULT_STREAM_CAPACITY` = 1024): an `EventStream<E>`
+  (`futures_util::Stream<Item = Result<Arc<E>, Lagged>>`) of every later `E`. Registered at the call, sees events after
+  middleware and before listeners like `next()`, never makes publishers wait (when its buffer is full the oldest event is
+  dropped and reported as `Err(Lagged { missed })`), and ends after `shutdown` or when the bus is dropped.
+- `EventBus::publish_after(delay, event)`: publish later from a background task (for an absolute `Instant` pass
+  `at.saturating_duration_since(Instant::now())`), dispatched like `publish_detached` (failures logged as
+  `publish_after.failed`). The returned `ScheduledPublish` has `cancel()` and `is_pending()` (`false` as soon as shutdown
+  starts); dropping it does not cancel. Not durable and not in flight (`wait_idle` and shutdown never wait for a delay):
+  shutdown, or dropping the bus, cancels pending ones and logs one WARN `publish_after.cancelled` with `count`.
+  `BusStats::scheduled_pending` counts them (a successful `cancel()` stops counting at once). Needs a Tokio runtime with
+  time enabled.
+- Wildcard listeners: `EventBus::subscribe_all` (short for `subscribe::<AnyEvent, _, _>`; `subscribe_with_policy` and
+  `HandlerDescriptor`s subscribing `AnyEvent` register one too) takes any handler or closure for the new `AnyEvent`
+  (`name()`, `downcast_ref::<E>()`, `is::<E>()`, `event_type_id()`, `as_any()`) and receives every event type except
+  `DeadLetter`, as normal listeners in each type's `order` walk (retries, timeout, condition, `max_concurrent` (shared
+  across types), dead letters carrying the original event, `publish_and_wait`). `BusStats::wildcard_subscriptions` lists
+  them; `subscriptions_by_event` / `listeners_for` do not include them.
+- `EventBus::publish_arc(Arc<E>)`: publish an `Arc<E>` as `E` without copying it (no `E: Clone`).
+- Async dead-letter listeners: `subscribe_dead_letters` accepts any handler or closure, like `subscribe`;
+  `#[dead_letter_handler]` and summer's `#[event_listener]` on `&DeadLetter` accept `async fn`. Dead-letter listeners run
+  in `order`, awaited in the failing listener's task (no extra permit or `max_concurrent` slot; the failing task keeps
+  its own permit meanwhile), honour `condition` and `handler_timeout`, and are waited for by `publish_and_wait` and
+  `shutdown`.
+- Middleware `after` hook: `Middleware<E>` and `SyncMiddleware<E>` have a provided no-op
+  `after(&self, event: &E, outcome: &PublishOutcome<'_>)`. It runs once a dispatch ends, in reverse order, on every
+  middleware whose `process` returned `Continue`, with the dispatch result, the elapsed time and the number of async
+  listener tasks spawned (their results are not included). A panic in `after` is caught and logged as
+  `middleware.after_panicked` (ERROR) and never changes the result. A publish future dropped mid-dispatch still calls
+  each of those hooks once, with `PublishOutcome::cancelled` set.
+- `EventBus::stopping()`: a future that resolves once `shutdown()` starts (immediately if already stopped) or when every
+  `EventBus` handle is dropped. Cancel-safe and does not keep the bus alive: race long async work against it with
+  `tokio::select!` to checkpoint instead of being aborted at `shutdown_timeout`. `EventBus::shutdown_deadline()` is the
+  instant the shutdown drain will abort remaining async listener tasks (`None` while running or with
+  `shutdown_timeout_unbounded()`).
+- `EventBus::transactional()` / `TransactionalEvents`: buffer events (`publish`, sync) and publish them in order on
+  `commit().await`, like Spring's `@TransactionalEventListener(AFTER_COMMIT)`. A failing publish does not stop the rest;
+  the first error is returned, later ones are logged as `transactional.publish_failed` (a stopped bus ends the commit with
+  `Stopped`). `rollback()` or drop discards the buffer.
+- `sqlx` feature (sqlx 0.9, matching summer-sqlx 0.7) with `TransactionalEvents::commit_with(tx)`: commits the database
+  transaction first and publishes the buffered events only on success; errors are the `#[non_exhaustive]`
+  `CommitError::{Database, Stopped, Events}`. If the bus is already stopped and events are buffered, the transaction is
+  rolled back (`CommitError::Stopped`) instead of committing data whose events would be lost (the bus's own work during
+  the shutdown drain still commits and publishes). The DB-agnostic `DbTransaction` trait (`persistence` feature) lives in
+  the new `jaeb-persistence` crate, which holds one adapter per database behind a feature (sea-orm and diesel can
+  follow). Works in axum, summer-rs or standalone; summer-jaeb's `sqlx` feature forwards to it and re-exports
+  `CommitError` / `DbTransaction`.
+- `testing` feature: `EventBus::record::<E>()` returns a `Recorder<E>` (`events`, `last`, `len`, `is_empty`, `clear`,
+  `wait_for(n, timeout)` failing with `WaitTimeout { expected, got }`), an unbounded recording for assertions in tests.
+- Metrics: `eventbus.permit_wait_seconds` histogram (`event`, `handler`, `kind` = `listener` | `bus`), recorded only when
+  a `max_concurrent` slot or `max_concurrent_async` permit was not free at once (timed-out and deferred waits included),
+  and an `eventbus.permit_timeout` counter (same labels) for `publish_permit_timeout`; `eventbus.stream.lagged` counter
+  (`event`), one per event dropped from a full `stream()` buffer; `eventbus.scheduled.pending` gauge (no labels, summed
+  over all buses) and `eventbus.scheduled.cancelled` counter (`event`) for `cancel()`, shutdown or dropping the bus.
+- Examples: `event-streams`, `delayed-publish`, `wildcard-listeners` and `testing-recorder`; `graceful-shutdown` shows
+  `stopping()` / `shutdown_deadline()`, `middleware` the `after` hook, `dead-letters` async dead-letter listeners,
+  `concurrency-limit` `WhenFull::Wait` vs `WhenFull::Drop`.
+- Criterion benchmarks (`cargo bench`): sync/async fan-out, contended publish, subscribe churn.
+- CI: `cargo-semver-checks` against the latest crates.io release; a `public-api` job diffs `cargo public-api` output for
+  `jaeb` and `summer-jaeb` (`--all-features`, pinned nightly) against the committed `public-api.txt` /
+  `public-api-summer-jaeb.txt`; Loom concurrency model tests for the dispatch counter, async task tracker,
+  `next()`/stream observer store and the scheduled-publish state machine
+  (`RUSTFLAGS="--cfg jaeb_loom" cargo test --release --lib loom_tests`). No user-visible change.
+
+### Changed
+
+- **Breaking:** (behaviour) a listener at its `max_concurrent` limit now makes `publish` wait for a free slot instead of
+  dropping the event. Slots are handed out in request order, so with `max_concurrent = 1` one publisher's events run one
+  at a time, in publish order. The wait logs `publish.permit_wait` after 5 s and honours `publish_permit_timeout`
+  (`EventBusError::PermitTimeout`); a publish from inside an async handler of the same bus waits inside the spawned task
+  instead. `.with_when_full(WhenFull::Drop)` (or `when_full = "drop"`) restores dropping; `handler.dropped` and
+  `eventbus.handler.dropped` now fire only then.
+- **Breaking:** `SubscriptionPolicy` gains the public field `when_full` (affects exhaustive destructuring), and
+  `SubscriptionPolicy::retry_strategy` is a `RetryStrategy` (was `Option<RetryStrategy>`), defaulting to
+  `RetryStrategy::Fixed(SubscriptionPolicy::DEFAULT_RETRY_DELAY)` (the same 100 ms as before); `with_retry_strategy`
+  is unchanged. `RetryStrategy::delay_for_attempt` is no longer public.
+- **Breaking:** `Arc<_>`, `Box<_>` and `AnyEvent` are rejected as event types everywhere (publish variants, subscribe,
+  `add_middleware`, `next`, transactional publish, `publish_after`) with `EventBusError::UnsupportedEventType { type_name }`
+  (subscribing `AnyEvent` registers a wildcard listener, middleware for `AnyEvent` is global middleware); `stream` /
+  `record` end at once with a WARN `stream.rejected`. Before, publishing an `Arc<X>` returned `Ok`, reached no `X`
+  listener and logged a WARN hint (gone). Use `publish_arc`. Detection is by name, so a user type literally named `Arc`
+  or `Box` with generic parameters is rejected too.
+- **Breaking:** error variants regrouped so `ConfigError` only holds build/policy/dependency validation:
+  - `EventBusError::MissingDependency { type_name: String }` -> `EventBusError::InvalidConfig { error:
+    ConfigError::MissingDependency { type_name: &'static str } }` (from `Deps::get_required` and `build()`).
+  - `ConfigError::ReferenceEventType` -> top-level `EventBusError::UnsupportedEventType { type_name }`; its message
+    tells a reference (`&X`) from a wrapper.
+  - `EventBusError::HandlerFailed { event_name, subscription_id, handler_name, attempts, error }` is now
+    `HandlerFailed(Box<HandlerFailure>)`; the new `#[non_exhaustive] HandlerFailure { event_name, subscription_id,
+    handler_name, attempts, error, permanent }` is also the element of `AsyncHandlersFailed::failures`. `permanent` means
+    the same as `DeadLetter::permanent`. Display and `source()` are unchanged. Migration:
+    `HandlerFailed { attempts, error, .. } => ..` -> `HandlerFailed(failure) => failure.attempts ..`.
+- **Breaking:** middleware is one pair of traits and one registration method. `Middleware<E>` (async) and
+  `SyncMiddleware<E>` (sync) replace `Middleware`, `SyncMiddleware`, `TypedMiddleware<E>` and `TypedSyncMiddleware<E>`;
+  `process` no longer takes `event_name`. Global middleware is middleware for `AnyEvent` (`event.name()`,
+  `event.downcast_ref::<X>()`, `event.is::<X>()` instead of `event_name` and `&dyn Any`). `EventBus::add_middleware(m)`
+  registers all four kinds (async or sync, typed or global, chosen by the traits `m` implements via the new sealed
+  `IntoMiddleware<E, Mode>`; name `E` with `add_middleware::<E, _, _>` if ambiguous) and replaces `add_sync_middleware`,
+  `add_typed_middleware` and `add_typed_sync_middleware`; `EventBusBuilder::middleware` replaces `sync_middleware`,
+  `typed_middleware` and `typed_sync_middleware`. Closure middleware is `|event: &E| ..` (was `|event_name, event| ..`),
+  and `middleware_fn::<E, _>` replaces `sync_middleware_fn` and `typed_sync_middleware_fn`. Ordering (global first, then
+  typed, each by registration), rejection, panics and dead-letter handling are unchanged.
+- **Breaking:** `DeadLetter::event` is an `AnyEvent` (was `Arc<dyn Any + Send + Sync>`), and `DeadLetter::event_name`
+  and `DeadLetter::event_as` are removed. Migration: `dl.event_name` -> `dl.event.name()`, `dl.event_as::<E>()` ->
+  `dl.event.downcast_ref::<E>()` (also `dl.event.is::<E>()`).
+- **Breaking:** `subscribe_dead_letters` gained a type parameter (`<H, M>`, it now takes async handlers too); calls that
+  name its generics explicitly need updating.
+- **Breaking:** `BusStats::total_subscriptions` is a method, `total_subscriptions()`, derived from
+  `subscriptions_by_event` and `wildcard_subscriptions`.
+- **Breaking:** the `jaeb::deps` module is private; use the root re-export `jaeb::Deps` (was also
+  `jaeb::deps::Deps`). `IntoHandler` (and the new `IntoMiddleware`) are sealed: they were only implementable in theory
+  (a hidden method returning a private type); implement `EventHandler` / `SyncEventHandler` instead. The `AsyncMode` /
+  `SyncMode` markers are hidden from the docs but still exported for turbofish use.
+- **Breaking:** `#[handler]` / `#[event_listener]` reject `retry_strategy` / `retry_base_ms` / `retry_max_ms` and
+  `retry_if` at compile time with `retries = 0`, as they already did without `retries`: they would never take effect.
+- **Breaking:** (summer-jaeb config) every duration in `[jaeb]` is in milliseconds: `handler_timeout_secs` ->
+  `handler_timeout_ms` and `shutdown_timeout_secs` -> `shutdown_timeout_ms` (multiply by 1000), matching
+  `publish_permit_timeout_ms`. The section is `deny_unknown_fields`, so a config that still uses an old key panics at
+  startup.
+- **Breaking:** (summer-jaeb) `#[event_listener]` lends `Component<T>` state by reference instead of cloning it on every
+  event. The kept function's parameter becomes `Component<&T>`, so `Component(db): Component<DbPool>` binds
+  `db: &DbPool`: a direct call passes `Component(&db)`, and a listener body that needs an owned value (moves it into
+  `tokio::spawn`, passes it by value, binds `Component(mut db)`) clones it first: `let db = db.clone();`.
+- **Breaking:** (summer-jaeb) `TypedListenerRegistrar` moved to the hidden `summer_jaeb::_private` module (it is only
+  implemented by `#[event_listener]` expansions, which are updated), and `JaebConfig` is `#[non_exhaustive]` (build it
+  from `app.toml` / `Default`, not with a struct literal).
+- Metrics: unnamed listeners are labelled `handler="unnamed"` instead of `handler="listener #N"`, so subscribing closures
+  at runtime no longer creates a new, never-removed time series per subscription.
+- `jaeb_macro_support::gen_handler_impl` takes `&PolicyAttrs` instead of a separate `name` argument (internal support
+  crate for the macros).
+- Performance: lower per-publish and per-listener overhead (sync and async dispatch, wildcard listeners, subscribe/unsubscribe); behaviour unchanged.
+- Docs: README trimmed to overview, install, quick start and feature links; USAGE.md is the single feature guide (one
+  section per feature, each pointing to its example), and its code blocks are doctested with `--all-features`.
+
+### Deprecated
+
+- The standalone macros `#[handler]` and `#[dead_letter_handler]` (crate `jaeb-macros`, feature `macros`) are
+  deprecated and will be removed before 1.0; every use site now gets a `deprecated` warning. Implement
+  `EventHandler` / `SyncEventHandler` (or use a closure) and subscribe it with `subscribe_with_policy` and a
+  `SubscriptionPolicy`, holding dependencies as struct fields (or resolving them from `Deps` in a `HandlerDescriptor`
+  registered with `EventBusBuilder::handler`); dead-letter handlers go to `subscribe_dead_letters`. See
+  [Migrating from the standalone macros](USAGE.md#migrating-from-the-standalone-macros). summer-jaeb's
+  `#[event_listener]` is not affected.
+- `jaeb::Dep<T>` (only meaningful as a `#[handler]` / `#[dead_letter_handler]` parameter) is deprecated with them and
+  hidden from the docs. Using the macros with `Dep` parameters warns once for the macro and once for importing `Dep`;
+  the macro-generated code adds no further warnings.
+
+### Removed
+
+- **Breaking:** the bus-wide default subscription policy: `EventBusBuilder::default_subscription_policy`,
+  `EventBus::default_policy` and `ConfigError::RetryInDefaultPolicy` are gone. `subscribe` / `subscribe_all` use
+  `SubscriptionPolicy::default()`, and `#[handler]` / `#[event_listener]` attributes override
+  `SubscriptionPolicy::default()` instead of the bus default. The bus-wide `handler_timeout` stays. Migration: build the
+  policy per listener (`SubscriptionPolicy::default().with_dead_letter(false)` ...) and pass it to
+  `subscribe_with_policy`; replace `bus.default_policy()` with `SubscriptionPolicy::default()`.
+- **Breaking:** `ConfigError::AsyncDeadLetterListener` (async dead-letter listeners are allowed now).
+- **Breaking:** `BusStats::registered_event_types` (use `subscriptions_by_event.keys()`).
+- Examples: `jaeb-demo` (redundant; its Prometheus exporter targeted metrics 0.24 and received no jaeb metrics),
+  `macro-handlers` and `axum-integration-macros` (they taught the deprecated macros; `axum-integration` shows the same
+  app with plain handler structs); `closure-handlers` is merged into `basic-pubsub`.
+
+### Fixed
+
+- Generated `#[handler]` / `#[dead_letter_handler]` / `#[event_listener]` registration code no longer binds plain `bus`,
+  `deps`, `handler` or `app` names: a `retry_if` path with one of those names now resolves to the user's function instead
+  of failing with a type error.
+- `BusStats::subscriptions_by_event` no longer loses listeners when two event types share a `type_name` (e.g. two
+  versions of one crate); their listeners are merged under one entry.
+- A publish that comes back to a bus through another bus's dispatch is now accepted during that bus's shutdown drain
+  instead of returning `EventBusError::Stopped` (bus A's middleware or sync listener awaits `B.publish`, whose sync
+  listener publishes to A). `shutdown` and `wait_idle` called along such a chain no longer wait for themselves.
+
 ## [0.7.0] - 2026-12-10
 
 ### Breaking Changes

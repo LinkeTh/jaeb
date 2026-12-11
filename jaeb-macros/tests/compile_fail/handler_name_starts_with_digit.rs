@@ -1,5 +1,5 @@
 //! A function name whose PascalCase form starts with a digit cannot name the generated struct.
-
+#![allow(deprecated)]
 use jaeb::{HandlerResult, handler};
 
 #[derive(Clone)]

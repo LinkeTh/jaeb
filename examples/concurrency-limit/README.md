@@ -1,7 +1,7 @@
 # concurrency-limit
 
-Shows how `max_concurrent_async` caps the number of async handler tasks running
-in parallel across the bus.
+Shows the two concurrency limits: `max_concurrent_async` across the whole bus, and `max_concurrent` per
+listener with its two overflow behaviours, `WhenFull::Wait` (default) and `WhenFull::Drop`.
 
 ## Run
 
@@ -11,12 +11,19 @@ cargo run -p concurrency-limit
 
 ## What it demonstrates
 
-| Concept                                       | Where                                                                  |
-|-----------------------------------------------|------------------------------------------------------------------------|
-| `EventBus::builder().max_concurrent_async(n)` | Limits in-flight async tasks to `n` at a time                          |
+| Concept                                       | Where                                                                        |
+|-----------------------------------------------|------------------------------------------------------------------------------|
+| `EventBus::builder().max_concurrent_async(n)` | `bus_wide_limit`: at most 2 async handlers run at once (peak is measured)    |
 | Backpressure                                  | `publish` waits for a permit before spawning; nothing is dropped. Publishes from inside an async handler don't wait (the spawned task waits instead) |
-| Peak concurrency tracking                     | `TrackedHandler` uses `Arc<AtomicUsize>` to measure actual peak        |
-| Assertion                                     | `assert!(peak <= 2)` verifies the cap is never violated                |
+| `with_max_concurrent(1)` + `WhenFull::Wait`   | `per_listener_wait`: `publish` waits for the slot; FIFO, so events run in publish order |
+| `with_when_full(WhenFull::Drop)`              | `per_listener_drop`: events arriving while the listener is busy are dropped; `publish` returns `Ok`, no dead letter, `handler.dropped` warning |
 
-With 8 events published and a limit of 2, each batch of 2 handlers runs for
-100 ms before the next batch starts.
+## Expected output
+
+```
+processed work 1
+...
+bus-wide: peak concurrency 2 (limit was 2)
+wait: processed [1, 2, 3, 4, 5]
+drop: processed [1] (the rest were dropped)
+```

@@ -1,19 +1,34 @@
 mod builder;
+mod next;
 mod publish;
+#[cfg(feature = "testing")]
+mod recorder;
+mod scheduled;
+mod stream;
 mod subscribe;
+mod transactional;
+
+#[cfg(all(test, jaeb_loom))]
+mod loom_tests;
 
 pub use builder::EventBusBuilder;
+pub use next::NextEvent;
+#[cfg(feature = "testing")]
+pub use recorder::{Recorder, WaitTimeout};
+pub use scheduled::ScheduledPublish;
+pub use stream::{EventStream, Lagged};
+pub use transactional::TransactionalEvents;
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use crate::sync::{AtomicU64, AtomicUsize, Notify, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use crate::error::EventBusError;
-use crate::registry::dispatch::{IN_ASYNC_HANDLER, IN_DISPATCH};
-use crate::registry::{AsyncTaskTracker, MutableRegistry, RegistrySnapshot};
-use crate::types::{BusConfig, BusStats, SubscriptionId, SubscriptionPolicy};
+use crate::registry::dispatch::{AsyncTaskScope, IN_DISPATCH};
+use crate::registry::{AsyncTaskTracker, MutableRegistry, NextWaiters, RegistrySnapshot};
+use crate::types::{BusConfig, BusStats, SubscriptionId};
 use arc_swap::ArcSwap;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Semaphore, watch};
 
 const DISPATCH_CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
 const DISPATCH_COUNT_MASK: usize = DISPATCH_CLOSED_BIT - 1;
@@ -21,15 +36,26 @@ const DISPATCH_COUNT_MASK: usize = DISPATCH_CLOSED_BIT - 1;
 pub(super) struct Inner {
     pub(super) snapshot: ArcSwap<RegistrySnapshot>,
     pub(super) registry: Mutex<MutableRegistry>,
-    pub(super) default_policy: SubscriptionPolicy,
+    /// Pending `next()` futures; outside the snapshot so they never rebuild it.
+    pub(super) waiters: NextWaiters,
     pub(super) tracker: Arc<AsyncTaskTracker>,
     pub(super) async_limit: Option<Arc<Semaphore>>,
     pub(super) shutdown_timeout: Option<Duration>,
     pub(super) handler_timeout: Option<Duration>,
+    pub(crate) publish_permit_timeout: Option<Duration>,
     pub(super) dispatch_state: AtomicUsize,
     pub(super) dispatches_drained: Notify,
+    /// Drains waiting on `dispatches_drained` ([`Inner::register_drain_waiter`]): the last finishing dispatch
+    /// only notifies (a mutex lock) when one is registered.
+    pub(super) drain_waiters: AtomicUsize,
+    /// Flipped to `true` when shutdown starts; [`EventBus::stopping`] futures hold only a receiver.
+    pub(super) stopping: watch::Sender<bool>,
+    /// Set once when shutdown starts (bounded `shutdown_timeout` only); see [`EventBus::shutdown_deadline`].
+    pub(super) shutdown_deadline: OnceLock<tokio::time::Instant>,
     pub(super) next_listener_id: AtomicU64,
     pub(super) next_middleware_id: AtomicU64,
+    /// Scheduled publishes (`publish_after`) still waiting for their time.
+    pub(super) scheduled_pending: AtomicUsize,
 }
 
 impl Inner {
@@ -39,6 +65,19 @@ impl Inner {
 
     pub(super) fn dispatches_in_flight(&self) -> usize {
         self.dispatch_state.load(Ordering::Acquire) & DISPATCH_COUNT_MASK
+    }
+
+    /// Register, then create `dispatches_drained.notified()`, then check [`drained_after_register`](Self::drained_after_register):
+    /// either that check sees the last dispatch gone, or the last guard drop sees this registration and notifies.
+    pub(super) fn register_drain_waiter(&self) -> DrainWaiter<'_> {
+        self.drain_waiters.fetch_add(1, Ordering::Relaxed);
+        DrainWaiter(self)
+    }
+
+    /// Dispatches in flight, read with an RMW: if it precedes the last guard drop's decrement, that drop
+    /// synchronizes with it and so sees the registration (sequenced before); otherwise it reads zero.
+    pub(super) fn drained_after_register(&self) -> bool {
+        self.dispatch_state.fetch_add(0, Ordering::AcqRel) & DISPATCH_COUNT_MASK == 0
     }
 
     pub(super) fn close_dispatches(&self) -> bool {
@@ -53,6 +92,11 @@ impl Inner {
                 .compare_exchange_weak(state, new_state, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                // Deadline before the signal, so a woken `stopping()` waiter already sees it.
+                if let Some(deadline) = self.shutdown_timeout.and_then(|t| tokio::time::Instant::now().checked_add(t)) {
+                    let _ = self.shutdown_deadline.set(deadline);
+                }
+                self.stopping.send_replace(true);
                 return true;
             }
         }
@@ -101,10 +145,7 @@ impl WeakEventBus {
 
 impl std::fmt::Debug for EventBus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EventBus")
-            .field("default_policy", &self.inner.default_policy)
-            .field("shutdown_called", &self.inner.is_stopped())
-            .finish()
+        f.debug_struct("EventBus").field("shutdown_called", &self.inner.is_stopped()).finish()
     }
 }
 
@@ -130,11 +171,7 @@ impl EventBus {
         let inner = Arc::new(Inner {
             snapshot: ArcSwap::from_pointee(RegistrySnapshot::default()),
             registry: Mutex::new(MutableRegistry::new()),
-            // A bus-wide name would give every listener the same name.
-            default_policy: SubscriptionPolicy {
-                name: None,
-                ..config.default_policy
-            },
+            waiters: NextWaiters::default(),
             tracker,
             // Tokio panics above MAX_PERMITS (~2.3e18); that many permits is unlimited anyway.
             async_limit: config
@@ -142,10 +179,15 @@ impl EventBus {
                 .map(|n| Arc::new(Semaphore::new(n.min(Semaphore::MAX_PERMITS)))),
             shutdown_timeout: config.shutdown_timeout,
             handler_timeout: config.handler_timeout,
+            publish_permit_timeout: config.publish_permit_timeout,
             dispatch_state: AtomicUsize::new(0),
             dispatches_drained: Notify::new(),
+            drain_waiters: AtomicUsize::new(0),
+            stopping: watch::Sender::new(false),
+            shutdown_deadline: OnceLock::new(),
             next_listener_id: AtomicU64::new(1),
             next_middleware_id: AtomicU64::new(1),
+            scheduled_pending: AtomicUsize::new(0),
         });
 
         Self { inner }
@@ -189,14 +231,10 @@ impl EventBus {
     }
 
     /// `true` inside this bus's own work (an async listener task, or the middleware and sync listeners of an
-    /// accepted dispatch).
-    ///
-    /// shortcut: each marker holds one bus id, so a nested dispatch of another bus hides this bus's marker
-    /// (bus A's middleware awaiting `B.publish` whose sync listener publishes to A during A's drain gets
-    /// `Stopped`); keep a stack of ids if cross-bus chains need it.
+    /// accepted dispatch), also when reached through another bus's dispatch that this work awaits.
     fn in_own_work(&self) -> bool {
-        let own = |id: &usize| *id == self.id();
-        IN_ASYNC_HANDLER.try_with(own).unwrap_or(false) || IN_DISPATCH.try_with(own).unwrap_or(false)
+        let id = self.id();
+        AsyncTaskScope::current_is(id) || IN_DISPATCH.try_with(|chain| chain.contains(id)).unwrap_or(false)
     }
 
     /// `true` inside this bus's own work while a shutdown drains without having timed out.
@@ -238,9 +276,10 @@ impl EventBus {
         }
 
         let wait = async {
+            let _registered = self.inner.register_drain_waiter();
             loop {
                 let notified = self.inner.dispatches_drained.notified();
-                if self.inner.dispatches_in_flight() == 0 {
+                if self.inner.drained_after_register() {
                     return;
                 }
                 notified.await;
@@ -280,7 +319,8 @@ impl EventBus {
     ///
     /// Shutdown proceeds in the following order:
     /// 1. The bus is marked as stopped; subsequent publish/subscribe calls
-    ///    return [`EventBusError::Stopped`].
+    ///    return [`EventBusError::Stopped`]. Pending [`publish_after`](Self::publish_after)
+    ///    events are cancelled, not waited for.
     /// 2. Accepted dispatch tasks finish middleware and spawn any async listener work.
     /// 3. Tracked async listener tasks are awaited.
     /// 4. If the [`shutdown_timeout`](EventBusBuilder::shutdown_timeout) (30 s unless
@@ -313,6 +353,9 @@ impl EventBus {
     /// `shutdown_timeout` elapsed before all async tasks completed.
     pub async fn shutdown(&self) -> Result<(), EventBusError> {
         let first_close = self.inner.close_dispatches();
+        if first_close {
+            self.log_cancelled_scheduled();
+        }
 
         if self.in_own_work() {
             if first_close {
@@ -330,14 +373,23 @@ impl EventBus {
     }
 
     async fn drain_after_close(&self) -> Result<(), EventBusError> {
+        // Pending `next()` futures can no longer be fed once the drain ends: resolve them to `Stopped`. A guard, so a
+        // cancelled `shutdown()` (e.g. under `tokio::time::timeout`) or the early return below cannot leave them hanging.
+        struct ClearWaiters<'a>(&'a EventBus);
+        impl Drop for ClearWaiters<'_> {
+            fn drop(&mut self) {
+                self.0.inner.waiters.clear();
+            }
+        }
+        let _clear_waiters = ClearWaiters(self);
+
         // An earlier drain already timed out (only a timeout sets this): don't wait the full timeout again.
         if self.inner.tracker.is_rejecting_new_tasks() {
             return Err(EventBusError::ShutdownTimeout);
         }
-        let deadline = self
-            .inner
-            .shutdown_timeout
-            .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout)); // overflow = unbounded
+        // Set by the first `close_dispatches` (none = unbounded): a later call after a cancelled one keeps the deadline
+        // `shutdown_deadline()` reported instead of starting a new one.
+        let deadline = self.inner.shutdown_deadline.get().copied();
 
         let mut timed_out = self.wait_for_dispatches_to_drain(Self::remaining_timeout(deadline)).await;
         if timed_out {
@@ -358,20 +410,81 @@ impl EventBus {
         }
     }
 
-    /// The policy applied to subscriptions that do not pass their own
-    /// (see [`EventBusBuilder::default_subscription_policy`]).
-    ///
-    /// Generated handler code starts from this policy, so attributes only override what they name.
-    pub fn default_policy(&self) -> SubscriptionPolicy {
-        self.inner.default_policy
-    }
-
     /// Return `true` until [`shutdown`](Self::shutdown) has been called.
     ///
     /// This only reports whether the bus still accepts work; it is not a health
     /// check of the listeners. It performs only an atomic load.
     pub fn is_running(&self) -> bool {
         !self.inner.is_stopped()
+    }
+
+    /// A future that resolves once [`shutdown`](Self::shutdown) has started (immediately if it already has),
+    /// or once every `EventBus` handle has been dropped.
+    ///
+    /// Long-running async listeners can race their work against it to checkpoint and return early
+    /// instead of being aborted at the [`shutdown_timeout`](EventBusBuilder::shutdown_timeout).
+    /// The future does not keep the bus alive, is cheap to create and cancel-safe.
+    ///
+    /// ```
+    /// use jaeb::{EventBus, EventHandler, HandlerResult};
+    ///
+    /// struct Import;
+    ///
+    /// struct Importer;
+    ///
+    /// impl EventHandler<Import> for Importer {
+    ///     async fn handle(&self, _event: &Import, bus: &EventBus) -> HandlerResult {
+    ///         let work = tokio::time::sleep(std::time::Duration::from_secs(3600));
+    ///         tokio::select! {
+    ///             () = work => Ok(()),
+    ///             () = bus.stopping() => {
+    ///                 // Save progress here; `bus.shutdown_deadline()` says how long there is.
+    ///                 Ok(())
+    ///             }
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// let bus = EventBus::builder().build().expect("build bus");
+    /// let _sub = bus.subscribe(Importer).expect("subscribe");
+    /// bus.publish(Import).await.expect("publish");
+    /// bus.shutdown().await.expect("the importer stops early");
+    /// # }
+    /// ```
+    pub fn stopping(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut stopping = self.inner.stopping.subscribe();
+        async move {
+            // An `Err` means the sender was dropped with the bus: treat that as stopping too.
+            let _ = stopping.wait_for(|stopping| *stopping).await;
+        }
+    }
+
+    /// When the shutdown drain will abort the remaining async listener tasks.
+    ///
+    /// `None` while the bus is running and when the shutdown timeout is unbounded
+    /// ([`shutdown_timeout_unbounded`](EventBusBuilder::shutdown_timeout_unbounded)); otherwise
+    /// the moment the first [`shutdown`](Self::shutdown) call started plus the `shutdown_timeout`.
+    ///
+    /// ```
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// let bus = jaeb::EventBus::builder().build().expect("build bus");
+    /// assert!(bus.shutdown_deadline().is_none());
+    /// bus.shutdown().await.expect("shutdown");
+    /// assert!(bus.shutdown_deadline().is_some()); // 30 s default timeout
+    /// # }
+    /// ```
+    pub fn shutdown_deadline(&self) -> Option<tokio::time::Instant> {
+        self.inner.shutdown_deadline.get().copied()
+    }
+
+    /// Whether a publish from the current task would be accepted: running, or the bus's own work during the
+    /// shutdown drain (mirrors [`begin_dispatch`](Self::begin_dispatch)).
+    #[cfg_attr(not(feature = "persistence"), allow(dead_code))]
+    pub(crate) fn accepts_publish(&self) -> bool {
+        !self.inner.is_stopped() || self.in_own_work_during_drain()
     }
 
     /// Wait until no publish is dispatching and no async listener task is running.
@@ -418,8 +531,17 @@ impl EventBus {
     /// state (e.g. what was still in flight after a [`ShutdownTimeout`](EventBusError::ShutdownTimeout))
     /// can be inspected.
     pub fn stats(&self) -> BusStats {
-        self.lock_registry()
-            .stats(self.inner.tracker.in_flight(), self.inner.dispatches_in_flight())
+        let mut stats = self
+            .lock_registry()
+            .stats(self.inner.tracker.in_flight(), self.inner.dispatches_in_flight());
+        // Shutdown cancels every pending scheduled publish; their tasks decrement the counter only when they next run
+        // (zeroing it here would underflow then), so a stopped bus reports 0 like `ScheduledPublish::is_pending`.
+        stats.scheduled_pending = if self.inner.is_stopped() {
+            0
+        } else {
+            self.inner.scheduled_pending.load(Ordering::Acquire)
+        };
+        stats
     }
 }
 
@@ -431,7 +553,8 @@ impl DispatchGuard<'_> {
     fn finish_inner(inner: &Inner) {
         let prev = inner.dispatch_state.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev & DISPATCH_COUNT_MASK > 0, "dispatch counter underflow");
-        if (prev & DISPATCH_COUNT_MASK) == 1 {
+        // Only a registered drain needs the wake-up (a mutex lock); see `Inner::drained_after_register`.
+        if (prev & DISPATCH_COUNT_MASK) == 1 && inner.drain_waiters.load(Ordering::Relaxed) != 0 {
             inner.dispatches_drained.notify_waiters();
         }
     }
@@ -440,6 +563,15 @@ impl DispatchGuard<'_> {
 impl Drop for DispatchGuard<'_> {
     fn drop(&mut self) {
         Self::finish_inner(self.inner);
+    }
+}
+
+/// A registered drain waiter (see [`Inner::register_drain_waiter`]); unregisters on drop.
+pub(super) struct DrainWaiter<'a>(&'a Inner);
+
+impl Drop for DrainWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.drain_waiters.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

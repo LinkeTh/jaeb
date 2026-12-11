@@ -29,11 +29,16 @@ pub struct PolicyAttrs {
     pub retry_max_ms: Option<u64>,
     /// Path to a `fn(&(dyn Error + Send + Sync)) -> bool` retry predicate.
     pub retry_if: Option<TokenStream>,
+    /// Path to a `fn(&EventType) -> bool` condition; `false` skips the event for this listener.
+    /// Not part of the policy: emitted as the handler trait's `condition` method.
+    pub condition: Option<TokenStream>,
     pub dead_letter: Option<bool>,
     /// Per-attempt timeout in milliseconds (async listeners only), overriding the bus `handler_timeout`.
     pub timeout_ms: Option<u64>,
-    /// Per-listener concurrency limit (async listeners only); events arriving while full are dropped.
+    /// Per-listener concurrency limit (async listeners only); see `when_full` for events arriving while full.
     pub max_concurrent: Option<usize>,
+    /// `"wait"` or `"drop"`: what `publish` does while the listener is at `max_concurrent` (async only, needs `max_concurrent`).
+    pub when_full: Option<String>,
     /// Spring `@Order` semantics: lower runs first.
     pub order: Option<i32>,
     /// Human-readable listener name. Defaults to the function name when unset.
@@ -58,6 +63,13 @@ fn string(expr: &Expr) -> syn::Result<String> {
     match expr {
         Expr::Lit(ExprLit { lit: Lit::Str(lit), .. }) => Ok(lit.value()),
         _ => Err(syn::Error::new_spanned(expr, "expected string literal")),
+    }
+}
+
+fn fn_path(expr: &Expr, example: &str) -> syn::Result<TokenStream> {
+    match expr {
+        Expr::Path(path) if path.qself.is_none() => Ok(quote! { #path }),
+        _ => Err(syn::Error::new_spanned(expr, format!("expected a path to a function, e.g. `{example}`"))),
     }
 }
 
@@ -101,17 +113,16 @@ impl Parse for PolicyAttrs {
                     });
                     set(&mut attrs.max_concurrent, &key, span, max)?;
                 }
-                "name" => set(&mut attrs.name, &key, span, string(value))?,
-                "retry_if" => {
-                    let path = match value {
-                        Expr::Path(expr) if expr.qself.is_none() => Ok(quote! { #expr }),
-                        _ => Err(syn::Error::new_spanned(
-                            value,
-                            "expected a path to a function, e.g. `retry_if = is_transient`",
-                        )),
-                    };
-                    set(&mut attrs.retry_if, &key, span, path)?;
+                "when_full" => {
+                    let when_full = string(value).and_then(|s| match s.as_str() {
+                        "wait" | "drop" => Ok(s),
+                        _ => Err(syn::Error::new_spanned(value, "expected one of: \"wait\", \"drop\"")),
+                    });
+                    set(&mut attrs.when_full, &key, span, when_full)?;
                 }
+                "name" => set(&mut attrs.name, &key, span, string(value))?,
+                "retry_if" => set(&mut attrs.retry_if, &key, span, fn_path(value, "retry_if = is_transient"))?,
+                "condition" => set(&mut attrs.condition, &key, span, fn_path(value, "condition = is_large_order"))?,
                 "retry_strategy" => {
                     let strategy = string(value).and_then(|s| match s.as_str() {
                         "fixed" | "exponential" | "exponential_jitter" => Ok(s),
@@ -140,7 +151,7 @@ impl Parse for PolicyAttrs {
                     return Err(syn::Error::new_spanned(
                         &pair.path,
                         format!(
-                            "unknown attribute `{key}`, expected one of: retries, retry_strategy, retry_base_ms, retry_max_ms, retry_if, dead_letter, timeout_ms, max_concurrent, order, name"
+                            "unknown attribute `{key}`, expected one of: retries, retry_strategy, retry_base_ms, retry_max_ms, retry_if, condition, dead_letter, timeout_ms, max_concurrent, when_full, order, name"
                         ),
                     ));
                 }
@@ -192,19 +203,31 @@ impl Parse for PolicyAttrs {
                 }
                 _ => {}
             }
-            if attrs.retries.is_none() {
+            if attrs.retries.unwrap_or(0) == 0 {
                 return Err(syn::Error::new(
                     span,
-                    "retry strategy attributes have no effect without `retries`; add `retries = N` or remove retry-related attributes",
+                    "retry strategy attributes have no effect without `retries` > 0; set `retries = N` (N >= 1) or remove retry-related attributes",
                 ));
             }
         }
 
         if attrs.retry_if.is_some()
-            && attrs.retries.is_none()
+            && attrs.retries.unwrap_or(0) == 0
             && let Some(span) = span_of("retry_if")
         {
-            return Err(syn::Error::new(span, "`retry_if` has no effect without `retries`; add `retries = N`"));
+            return Err(syn::Error::new(
+                span,
+                "`retry_if` has no effect without `retries` > 0; set `retries = N` (N >= 1)",
+            ));
+        }
+
+        if attrs.max_concurrent.is_none()
+            && let Some(span) = span_of("when_full")
+        {
+            return Err(syn::Error::new(
+                span,
+                "`when_full` has no effect without `max_concurrent`; set `max_concurrent = N` (N >= 1) or remove `when_full`",
+            ));
         }
 
         Ok(attrs)
@@ -237,8 +260,15 @@ impl PolicyAttrs {
         }
     }
 
-    /// Reject the async-only attributes (`timeout_ms`, `max_concurrent`, `dead_letter`) on a sync listener.
+    /// Reject the async-only attributes (`timeout_ms`, `max_concurrent`, `when_full`, `dead_letter`) on a sync listener.
     pub fn reject_async_only_on_sync(&self) -> syn::Result<()> {
+        // Before `max_concurrent`, which `when_full` requires: point at the attribute the user is asking about.
+        if let Some(span) = self.span_of("when_full") {
+            return Err(syn::Error::new(
+                span,
+                "`when_full` has no effect on sync handlers: they run inline, one per publish; remove `when_full` (or make the handler async)",
+            ));
+        }
         if let Some(span) = self.span_of("timeout_ms") {
             return Err(syn::Error::new(
                 span,
@@ -261,10 +291,9 @@ impl PolicyAttrs {
     }
 
     /// Generate a `SubscriptionPolicy` expression overriding only the attributes
-    /// that were set. Starts from `bus.default_policy()`, so the generated code
-    /// must have `bus: &::jaeb::EventBus` in scope.
+    /// that were set. Starts from `::jaeb::SubscriptionPolicy::default()`.
     pub fn gen_subscription_policy(&self) -> TokenStream {
-        let mut chain = quote! { bus.default_policy() };
+        let mut chain = quote! { ::jaeb::SubscriptionPolicy::default() };
 
         if let Some(r) = self.retries {
             chain = quote! { #chain.with_max_retries(#r) };
@@ -307,6 +336,15 @@ impl PolicyAttrs {
 
         if let Some(max) = self.max_concurrent {
             chain = quote! { #chain.with_max_concurrent(#max) };
+        }
+
+        if let Some(when_full) = &self.when_full {
+            let variant = if when_full == "drop" {
+                quote! { Drop }
+            } else {
+                quote! { Wait }
+            };
+            chain = quote! { #chain.with_when_full(::jaeb::WhenFull::#variant) };
         }
 
         if let Some(order) = self.order {
@@ -391,20 +429,30 @@ pub fn parse_injected_params<T>(
 
 /// `EventHandler<E>` (async) or `SyncEventHandler<E>` impl on `self_ty` that calls `fn_ident`
 /// with the event, then `args` (injected values), with the bus inserted at `bus_pos`.
+/// `attrs` supplies the listener name (defaulting to the function name) and the `condition`.
 pub fn gen_handler_impl(
     is_async: bool,
     self_ty: impl ToTokens,
     event_ty: &Type,
     fn_ident: &syn::Ident,
     mut args: Vec<TokenStream>,
-    name: Option<&str>,
+    attrs: &PolicyAttrs,
     bus_pos: Option<usize>,
 ) -> TokenStream {
     // `__jaeb_*` names: plain `event`/`bus` would shadow a user function with that name.
     if let Some(pos) = bus_pos {
         args.insert(pos, quote! { __jaeb_bus });
     }
-    let name_method = gen_name_method(name);
+    let fn_name = syn::ext::IdentExt::unraw(fn_ident).to_string();
+    let name_method = gen_name_method(attrs.listener_name(&fn_name));
+    // Spanned at the attribute value, so a predicate with the wrong signature is reported there.
+    let condition_method = attrs.condition.as_ref().map(|path| {
+        quote_spanned! {path.span()=>
+            fn condition(&self, __jaeb_event: &#event_ty) -> ::core::primitive::bool {
+                #path(__jaeb_event)
+            }
+        }
+    });
     // `fn_ident` carries the user's return-type span, so a non-`HandlerResult` return type is reported there.
     let (trait_name, asyncness, call) = if is_async {
         (
@@ -425,6 +473,7 @@ pub fn gen_handler_impl(
                 #call
             }
             #name_method
+            #condition_method
         }
     }
 }
@@ -445,6 +494,18 @@ pub fn gen_name_method(name: Option<&str>) -> TokenStream {
     quote! {
         fn name(&self) -> ::core::option::Option<&'static str> {
             #value
+        }
+    }
+}
+
+/// Rewrite each `Wrapper<T>` parameter (after the event) of `func` to `wrapper_path<&T>`, so the
+/// generated handler lends its build-time value by reference instead of cloning it per event.
+pub fn borrow_wrapper_params(func: &mut syn::ItemFn, wrapper: &str, wrapper_path: TokenStream) {
+    for arg in func.sig.inputs.iter_mut().skip(1) {
+        if let FnArg::Typed(pat_ty) = arg
+            && let Some(inner) = extract_wrapper_inner_type(&pat_ty.ty, wrapper)
+        {
+            *pat_ty.ty = syn::parse_quote! { #wrapper_path<&#inner> };
         }
     }
 }
@@ -673,6 +734,33 @@ mod tests {
     }
 
     #[test]
+    fn when_full_parses_and_validates() {
+        let attrs = parse_attrs(r#"max_concurrent = 1, when_full = "drop""#).expect("should parse");
+        assert!(
+            attrs
+                .gen_subscription_policy()
+                .to_string()
+                .contains("with_when_full (:: jaeb :: WhenFull :: Drop)")
+        );
+        let attrs = parse_attrs(r#"max_concurrent = 1, when_full = "wait""#).expect("should parse");
+        assert!(
+            attrs
+                .gen_subscription_policy()
+                .to_string()
+                .contains("with_when_full (:: jaeb :: WhenFull :: Wait)")
+        );
+        assert!(
+            attrs
+                .reject_async_only_on_sync()
+                .expect_err("sync")
+                .to_string()
+                .contains("`when_full` has no effect on sync")
+        );
+        assert!(parse_err(r#"when_full = "drop""#).contains("without `max_concurrent`"));
+        assert!(parse_err(r#"max_concurrent = 1, when_full = "block""#).contains(r#"expected one of: "wait", "drop""#));
+    }
+
+    #[test]
     fn parse_reject_zero_timeout() {
         assert!(parse_err("timeout_ms = 0").contains("`timeout_ms` must be greater than zero"));
     }
@@ -701,15 +789,27 @@ mod tests {
         assert!(attrs.reject_subscription_policy("x").is_err());
         let tokens = attrs.gen_subscription_policy().to_string();
         assert!(tokens.contains("with_retry_if (crate :: is_transient)"), "{tokens}");
-        assert!(parse_err("retry_if = is_transient").contains("without `retries`"));
+        assert!(parse_err("retry_if = is_transient").contains("without `retries` > 0"));
+        assert!(parse_err("retries = 0, retry_if = is_transient").contains("without `retries` > 0"));
+        assert!(parse_err(r#"retries = 0, retry_strategy = "fixed", retry_base_ms = 5"#).contains("without `retries` > 0"));
         assert!(parse_err(r#"retries = 1, retry_if = "f""#).contains("expected a path"));
     }
 
     #[test]
-    fn policy_starts_from_bus_default() {
+    fn parse_condition() {
+        let attrs = parse_attrs("condition = crate::is_large").expect("should parse");
+        assert!(attrs.reject_subscription_policy("x").is_err());
+        assert!(attrs.reject_async_only_on_sync().is_ok());
+        assert_eq!(attrs.condition.expect("condition").to_string(), "crate :: is_large");
+        assert!(parse_err(r#"condition = "f""#).contains("expected a path"));
+        assert!(parse_err("condition = a, condition = b").contains("duplicate attribute `condition`"));
+    }
+
+    #[test]
+    fn policy_starts_from_default() {
         let attrs = parse_attrs("order = -2").expect("should parse");
         let tokens = attrs.gen_subscription_policy().to_string();
-        assert!(tokens.starts_with("bus . default_policy ()"), "{tokens}");
+        assert!(tokens.starts_with(":: jaeb :: SubscriptionPolicy :: default ()"), "{tokens}");
         assert!(tokens.contains("with_order (- 2i32)"), "{tokens}");
     }
 }

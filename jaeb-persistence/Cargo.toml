@@ -1,0 +1,31 @@
+[package]
+name = "jaeb-persistence"
+version = "0.8.0"
+edition = "2024"
+authors = ["linket <t.linke@pripares.com>"]
+description = "Database transaction adapters for jaeb's transactional events (use through jaeb's `sqlx` feature)"
+license = "MIT"
+repository = "https://github.com/LinkeTh/jaeb"
+readme = "README.md"
+keywords = ["event-bus", "transaction", "sqlx", "outbox"]
+categories = ["asynchronous", "database"]
+rust-version = "1.96"
+
+[features]
+default = []
+# `DbTransaction` for `sqlx::Transaction`.
+sqlx = ["dep:sqlx"]
+
+[dependencies]
+# Same major as summer-sqlx 0.7.
+sqlx = { version = "0.9", optional = true, default-features = false }
+
+[dev-dependencies]
+# Path only (no version): stripped on publish, so the dev-cycle with `jaeb` never reaches crates.io.
+jaeb = { path = "..", features = ["sqlx"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[[test]]
+name = "sqlx"
+required-features = ["sqlx"]

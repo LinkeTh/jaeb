@@ -74,8 +74,8 @@ struct BlockingAsyncMiddleware {
     release: Arc<tokio::sync::Notify>,
 }
 
-impl jaeb::Middleware for BlockingAsyncMiddleware {
-    async fn process(&self, _name: &'static str, _event: &(dyn std::any::Any + Send + Sync)) -> jaeb::MiddlewareDecision {
+impl jaeb::Middleware<jaeb::AnyEvent> for BlockingAsyncMiddleware {
+    async fn process(&self, _event: &jaeb::AnyEvent) -> jaeb::MiddlewareDecision {
         self.started.fetch_add(1, Ordering::SeqCst);
         self.release.notified().await;
         jaeb::MiddlewareDecision::Continue
@@ -87,8 +87,8 @@ struct SleepingSyncMiddleware {
     release: Arc<tokio::sync::Notify>,
 }
 
-impl SyncMiddleware for SleepingSyncMiddleware {
-    fn process(&self, _name: &'static str, _event: &(dyn std::any::Any + Send + Sync)) -> jaeb::MiddlewareDecision {
+impl SyncMiddleware<jaeb::AnyEvent> for SleepingSyncMiddleware {
+    fn process(&self, _event: &jaeb::AnyEvent) -> jaeb::MiddlewareDecision {
         self.started.fetch_add(1, Ordering::SeqCst);
         tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(self.release.notified()));
         jaeb::MiddlewareDecision::Continue
@@ -271,7 +271,7 @@ async fn shutdown_timeout_rejects_async_spawn_after_sync_middleware_completes() 
     let handler_started = Arc::new(AtomicUsize::new(0));
 
     let _mw = bus
-        .add_sync_middleware(SleepingSyncMiddleware {
+        .add_middleware(SleepingSyncMiddleware {
             started: Arc::clone(&middleware_started),
             release: Arc::clone(&middleware_release),
         })
@@ -412,8 +412,8 @@ struct ShutdownFromMiddleware {
     bus: EventBus,
 }
 
-impl jaeb::Middleware for ShutdownFromMiddleware {
-    async fn process(&self, _name: &'static str, _event: &(dyn std::any::Any + Send + Sync)) -> jaeb::MiddlewareDecision {
+impl jaeb::Middleware<jaeb::AnyEvent> for ShutdownFromMiddleware {
+    async fn process(&self, _event: &jaeb::AnyEvent) -> jaeb::MiddlewareDecision {
         self.bus.shutdown().await.expect("shutdown from middleware should succeed");
         jaeb::MiddlewareDecision::Continue
     }
@@ -472,8 +472,8 @@ struct ShutsDownOtherBus {
     seen_done: Arc<AtomicUsize>,
 }
 
-impl jaeb::Middleware for ShutsDownOtherBus {
-    async fn process(&self, _name: &'static str, _event: &(dyn std::any::Any + Send + Sync)) -> jaeb::MiddlewareDecision {
+impl jaeb::Middleware<jaeb::AnyEvent> for ShutsDownOtherBus {
+    async fn process(&self, _event: &jaeb::AnyEvent) -> jaeb::MiddlewareDecision {
         self.other.shutdown().await.expect("other bus shutdown");
         self.seen_done.store(self.other_done.load(Ordering::SeqCst), Ordering::SeqCst);
         jaeb::MiddlewareDecision::Continue
@@ -687,4 +687,100 @@ async fn repeated_shutdown_after_timeout_returns_immediately() {
 async fn huge_shutdown_timeout_does_not_overflow() {
     let bus = EventBus::builder().shutdown_timeout(Duration::MAX).build().expect("valid config");
     bus.shutdown().await.expect("shutdown with Duration::MAX timeout");
+}
+
+// ── Cross-bus chain during a drain ───────────────────────────────────
+
+#[derive(Clone)]
+struct Ping;
+
+/// Bus A middleware: on `Work`, waits for `release`, then awaits a publish on bus B.
+struct AwaitsOtherBusPublish {
+    other: EventBus,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl jaeb::Middleware<jaeb::AnyEvent> for AwaitsOtherBusPublish {
+    async fn process(&self, event: &jaeb::AnyEvent) -> jaeb::MiddlewareDecision {
+        if event.is::<Work>() {
+            self.started.notify_one();
+            self.release.notified().await;
+            self.other.publish(Ping).await.expect("publish on bus B");
+        }
+        jaeb::MiddlewareDecision::Continue
+    }
+}
+
+/// A's middleware awaits `B.publish`, whose sync listener publishes back to A while A drains: that is still A's own
+/// in-flight work, so it must be accepted and delivered, not rejected as `Stopped`.
+#[tokio::test]
+async fn publish_back_through_other_bus_dispatch_is_accepted_during_drain() {
+    let bus_a = EventBus::builder().build().expect("valid config");
+    let bus_b = EventBus::builder().build().expect("valid config");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let rejected = Arc::new(AtomicUsize::new(0));
+    let delivered = Arc::new(AtomicUsize::new(0));
+
+    let _mw = bus_a
+        .add_middleware(AwaitsOtherBusPublish {
+            other: bus_b.clone(),
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        })
+        .expect("add middleware");
+    let _ = bus_a
+        .subscribe({
+            let delivered = Arc::clone(&delivered);
+            move |_: &FollowUp, _: &EventBus| -> HandlerResult {
+                delivered.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .expect("subscribe follow-up on A");
+    let _ = bus_b
+        .subscribe({
+            let bus_a = bus_a.clone();
+            let rejected = Arc::clone(&rejected);
+            move |_: &Ping, _: &EventBus| -> HandlerResult {
+                if bus_a.publish_detached(FollowUp).is_err() {
+                    rejected.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+        })
+        .expect("subscribe ping on B");
+
+    let publish = tokio::spawn({
+        let bus_a = bus_a.clone();
+        async move { bus_a.publish(Work { value: 1 }).await }
+    });
+    started.notified().await;
+
+    let shutdown = tokio::spawn({
+        let bus_a = bus_a.clone();
+        async move { bus_a.shutdown().await }
+    });
+    tokio::task::yield_now().await;
+    assert!(!bus_a.is_running(), "shutdown should have closed bus A");
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), publish)
+        .await
+        .expect("publish should finish")
+        .expect("publish task should not panic")
+        .expect("publish was accepted before shutdown");
+    tokio::time::timeout(Duration::from_secs(1), shutdown)
+        .await
+        .expect("shutdown should finish")
+        .expect("shutdown task should not panic")
+        .expect("shutdown should succeed");
+
+    assert_eq!(rejected.load(Ordering::SeqCst), 0, "A's own work reached through B must not get Stopped");
+    assert_eq!(
+        delivered.load(Ordering::SeqCst),
+        1,
+        "the follow-up must be delivered before shutdown returns"
+    );
 }

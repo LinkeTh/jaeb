@@ -43,15 +43,15 @@ async fn main() {
 
     // stats() returns a point-in-time snapshot of the bus state.
     let stats = bus.stats();
-    println!("total subscriptions: {}", stats.total_subscriptions);
-    println!("registered event types: {:?}", stats.registered_event_types);
+    println!("total subscriptions: {}", stats.total_subscriptions());
+    println!("registered event types: {:?}", stats.subscriptions_by_event.keys().collect::<Vec<_>>());
     println!("dispatches in-flight: {}", stats.dispatches_in_flight);
     println!("in-flight async: {}", stats.in_flight_async);
 
     // Per-event-type details include listener names.
     for (event_type, listeners) in &stats.subscriptions_by_event {
         for listener in listeners {
-            println!("  [{event_type}] id={}, name={:?}", listener.subscription_id, listener.name);
+            println!("  [{event_type}] {}, name={:?}", listener.subscription_id, listener.name);
         }
     }
 
@@ -63,7 +63,7 @@ async fn main() {
     // After shutdown, is_running returns false; stats still shows the final state.
     println!("running after shutdown: {}", bus.is_running());
     let final_stats = bus.stats();
-    println!("subscriptions after shutdown: {}", final_stats.total_subscriptions);
+    println!("subscriptions after shutdown: {}", final_stats.total_subscriptions());
 
     println!("done");
 }

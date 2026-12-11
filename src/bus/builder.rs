@@ -3,8 +3,8 @@ use std::time::Duration;
 use crate::deps::Deps;
 use crate::error::{ConfigError, EventBusError};
 use crate::handler::{DeadLetterDescriptor, HandlerDescriptor};
-use crate::middleware::{Middleware, SyncMiddleware, TypedMiddleware, TypedSyncMiddleware};
-use crate::types::{BusConfig, Event, SubscriptionPolicy};
+use crate::middleware::IntoMiddleware;
+use crate::types::{BusConfig, Event};
 
 use super::EventBus;
 
@@ -22,12 +22,12 @@ use super::EventBus;
 /// [`build`](Self::build). Dependencies required by those handlers are supplied
 /// via [`deps`](Self::deps).
 ///
-/// Middleware added with [`middleware`](Self::middleware) and its siblings is
+/// Middleware added with [`middleware`](Self::middleware) is
 /// installed first, so it already sees the first event any handler receives.
 ///
 /// ```rust,ignore
 /// let bus = EventBus::builder()
-///     .sync_middleware(AuditMiddleware)
+///     .middleware(AuditMiddleware)
 ///     .handler(ProcessPaymentHandler)
 ///     .handler(AuditLogHandler)
 ///     .dead_letter(LogDeadLetterHandler)
@@ -39,12 +39,10 @@ use super::EventBus;
 ///
 /// [`build`](Self::build) returns [`EventBusError::InvalidConfig`] when
 /// `max_concurrent_async` or `handler_timeout` was set to `0`
-/// ([`ConfigError::ZeroConcurrency`], [`ConfigError::ZeroHandlerTimeout`]), or when the
-/// [`default_subscription_policy`](Self::default_subscription_policy) sets retries
-/// ([`ConfigError::RetryInDefaultPolicy`]), or when a type was inserted into
+/// ([`ConfigError::ZeroConcurrency`], [`ConfigError::ZeroHandlerTimeout`]), or when a type was inserted into
 /// [`Deps`] twice ([`ConfigError::DuplicateDependency`]).
 ///
-/// [`build`](Self::build) returns [`EventBusError::MissingDependency`] when a
+/// [`build`](Self::build) also returns [`ConfigError::MissingDependency`] when a
 /// registered handler requires a dependency that was not supplied via
 /// [`deps`](Self::deps).
 pub struct EventBusBuilder {
@@ -120,7 +118,9 @@ impl EventBusBuilder {
     /// publish into each other can deadlock at their limits. This also does
     /// not extend to tasks the handler spawns itself: a handler that awaits a
     /// `tokio::spawn`ed task which publishes can deadlock when every permit is
-    /// held (`spawn_blocking` + `Handle::block_on` too). Publish directly from the handler instead.
+    /// held (`spawn_blocking` + `Handle::block_on` too, or an actor/channel the handler awaits that publishes).
+    /// Publish directly from the handler instead, and set a
+    /// [`publish_permit_timeout`](Self::publish_permit_timeout) so such a cycle fails with an error instead of hanging.
     /// A publish that waits more than 5 s for a permit logs a `publish.permit_wait` warning, and a
     /// [`handler_timeout`](Self::handler_timeout) frees a stuck handler's permit.
     ///
@@ -137,24 +137,25 @@ impl EventBusBuilder {
         self
     }
 
-    /// Set the fallback subscription policy applied to new subscriptions (async
-    /// and sync) that do not specify an explicit policy: `order`, `dead_letter`, `timeout` and
-    /// `max_concurrent` (each listener gets its own limit).
+    /// Limit how long [`EventBus::publish`](crate::EventBus::publish) waits for a
+    /// [`max_concurrent_async`](Self::max_concurrent_async) permit, or for a slot of a listener at its
+    /// [`max_concurrent`](crate::SubscriptionPolicy::max_concurrent) limit (with the default [`WhenFull::Wait`](crate::WhenFull::Wait)).
     ///
-    /// Retries are per listener only: a policy that sets `max_retries`, `retry_strategy`
-    /// or `retry_if` makes [`build`](Self::build) fail with
-    /// [`ConfigError::RetryInDefaultPolicy`](crate::ConfigError::RetryInDefaultPolicy).
+    /// When the deadline passes, `publish` stops and returns
+    /// [`EventBusError::PermitTimeout`](crate::EventBusError::PermitTimeout): like a failing sync listener, the
+    /// waiting async listener and every later listener for that event are skipped, while listeners that already
+    /// ran or were spawned are unaffected. A `publish.permit_timeout` warning is logged.
     ///
-    /// Overridden on a per-subscription basis by
-    /// [`EventBus::subscribe_with_policy`].
+    /// This turns a permit cycle (a handler awaiting a publish it does not make itself, e.g. through a spawned task
+    /// or a channel, while every permit is held) into an error instead of a hang: the handler sees the error, fails,
+    /// and frees its permit. `Duration::ZERO` fails as soon as no permit is free.
     ///
-    /// Explicit policies start from [`SubscriptionPolicy::default()`], not from this
-    /// one: build them from [`EventBus::default_policy`] to keep these settings.
-    /// The policy's `name` is ignored here.
+    /// Publishes awaited directly inside an async handler of this bus never wait here (their spawned task waits
+    /// instead), so this deadline does not apply to them. Without either limit it has no effect.
     ///
-    /// **Default:** [`SubscriptionPolicy::default()`].
-    pub fn default_subscription_policy(mut self, policy: SubscriptionPolicy) -> Self {
-        self.config.default_policy = policy;
+    /// **Default:** none (wait as long as it takes).
+    pub fn publish_permit_timeout(mut self, timeout: Duration) -> Self {
+        self.config.publish_permit_timeout = Some(timeout);
         self
     }
 
@@ -188,7 +189,7 @@ impl EventBusBuilder {
     /// the newly-created bus and the [`Deps`] container provided via
     /// [`deps`](Self::deps). Any required dependencies must be present in `Deps`
     /// by the time `build` is called or it will return
-    /// [`EventBusError::MissingDependency`].
+    /// [`ConfigError::MissingDependency`].
     ///
     /// **Lifetime:** [`build`](Self::build) discards the returned
     /// [`Subscription`](crate::Subscription), so the handler stays subscribed; to
@@ -205,9 +206,8 @@ impl EventBusBuilder {
     /// Register a dead-letter handler to be subscribed during [`build`](Self::build).
     ///
     /// The handler's [`DeadLetterDescriptor::register_dead_letter`] method is
-    /// called once. Dead-letter handlers must implement
-    /// [`SyncEventHandler<DeadLetter>`](crate::SyncEventHandler) — passing an
-    /// async handler is a compile-time error.
+    /// called once. Dead-letter handlers may be sync or async (see
+    /// [`EventBus::subscribe_dead_letters`](crate::EventBus::subscribe_dead_letters)).
     ///
     /// **Lifetime:** [`build`](Self::build) discards the returned
     /// [`Subscription`](crate::Subscription), so the handler stays subscribed; to
@@ -221,43 +221,18 @@ impl EventBusBuilder {
         self
     }
 
-    /// Add a global async middleware, installed by [`build`](Self::build) before any handler
-    /// is registered (see [`EventBus::add_middleware`]). Builder middleware runs in the order
-    /// it was added, before middleware added to the bus later.
-    pub fn middleware(mut self, middleware: impl Middleware) -> Self {
-        self.middlewares.push(Box::new(move |bus| bus.add_middleware(middleware).map(drop)));
-        self
-    }
-
-    /// Add a global sync middleware (a type or a closure), installed by [`build`](Self::build)
-    /// before any handler is registered (see [`EventBus::add_sync_middleware`]).
-    pub fn sync_middleware(mut self, middleware: impl SyncMiddleware) -> Self {
-        self.middlewares.push(Box::new(move |bus| bus.add_sync_middleware(middleware).map(drop)));
-        self
-    }
-
-    /// Add an async middleware for event type `E`, installed by [`build`](Self::build)
-    /// before any handler is registered (see [`EventBus::add_typed_middleware`]).
-    pub fn typed_middleware<E, M>(mut self, middleware: M) -> Self
+    /// Add a middleware for event type `E` (global with `E = `[`AnyEvent`](crate::AnyEvent)), installed by
+    /// [`build`](Self::build) before any handler is registered (see [`EventBus::add_middleware`], which accepts
+    /// the same async and sync middleware and closures). Builder middleware runs in the order it was added,
+    /// before middleware added to the bus later.
+    pub fn middleware<E, M, Mode>(mut self, middleware: M) -> Self
     where
         E: Event,
-        M: TypedMiddleware<E>,
+        M: IntoMiddleware<E, Mode>,
     {
+        let middleware = middleware.into_middleware();
         self.middlewares
-            .push(Box::new(move |bus| bus.add_typed_middleware::<E, M>(middleware).map(drop)));
-        self
-    }
-
-    /// Add a sync middleware (a type or a closure) for event type `E`, installed by
-    /// [`build`](Self::build) before any handler is registered
-    /// (see [`EventBus::add_typed_sync_middleware`]).
-    pub fn typed_sync_middleware<E, M>(mut self, middleware: M) -> Self
-    where
-        E: Event,
-        M: TypedSyncMiddleware<E>,
-    {
-        self.middlewares
-            .push(Box::new(move |bus| bus.add_typed_sync_middleware::<E, M>(middleware).map(drop)));
+            .push(Box::new(move |bus| bus.add_erased_middleware::<E>(middleware).map(drop)));
         self
     }
 
@@ -289,8 +264,8 @@ impl EventBusBuilder {
     /// 1. Validates configuration (returns [`EventBusError::InvalidConfig`] on
     ///    invalid settings).
     /// 2. Creates the [`EventBus`] runtime.
-    /// 3. Installs the middleware added via [`middleware`](Self::middleware) and its
-    ///    siblings, in registration order.
+    /// 3. Installs the middleware added via [`middleware`](Self::middleware), in
+    ///    registration order.
     /// 4. Calls [`HandlerDescriptor::register`] for each handler added via
     ///    [`handler`](Self::handler), in registration order.
     /// 5. Calls [`DeadLetterDescriptor::register_dead_letter`] for each handler
@@ -298,25 +273,18 @@ impl EventBusBuilder {
     ///
     /// # Errors
     ///
-    /// - [`EventBusError::InvalidConfig`] — `max_concurrent_async` (or the default policy's `max_concurrent`) is `0`
-    ///   ([`ConfigError::ZeroConcurrency`]) or `handler_timeout` (or the default
-    ///   policy's `timeout`) is zero ([`ConfigError::ZeroHandlerTimeout`]), or the default
-    ///   policy sets retries ([`ConfigError::RetryInDefaultPolicy`]), or a type was
-    ///   inserted into [`Deps`] twice ([`ConfigError::DuplicateDependency`]).
-    /// - [`EventBusError::MissingDependency`] — a registered handler requires a
-    ///   dependency that was not supplied via [`deps`](Self::deps).
+    /// - [`EventBusError::InvalidConfig`] — `max_concurrent_async` is `0`
+    ///   ([`ConfigError::ZeroConcurrency`]) or `handler_timeout` is zero ([`ConfigError::ZeroHandlerTimeout`]),
+    ///   a type was inserted into [`Deps`] twice ([`ConfigError::DuplicateDependency`]), or a registered handler
+    ///   requires a dependency that was not supplied via [`deps`](Self::deps) ([`ConfigError::MissingDependency`]).
     /// - [`EventBusError::Stopped`] — should not occur during build, but
     ///   propagated from subscription calls for completeness.
     pub fn build(self) -> Result<EventBus, EventBusError> {
-        if self.config.max_concurrent_async == Some(0) || self.config.default_policy.max_concurrent == Some(0) {
+        if self.config.max_concurrent_async == Some(0) {
             return Err(ConfigError::ZeroConcurrency.into());
         }
-        if self.config.handler_timeout == Some(Duration::ZERO) || self.config.default_policy.timeout == Some(Duration::ZERO) {
+        if self.config.handler_timeout == Some(Duration::ZERO) {
             return Err(ConfigError::ZeroHandlerTimeout.into());
-        }
-        let default = &self.config.default_policy;
-        if default.max_retries > 0 || default.retry_strategy.is_some() || default.retry_if.is_some() {
-            return Err(ConfigError::RetryInDefaultPolicy.into());
         }
         if let Some(type_name) = self.deps.duplicate() {
             return Err(ConfigError::DuplicateDependency { type_name }.into());

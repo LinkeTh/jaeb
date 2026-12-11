@@ -1,5 +1,5 @@
+#![allow(deprecated)]
 use jaeb::{HandlerResult, handler};
-
 struct E;
 
 fn never(_: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
