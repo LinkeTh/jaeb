@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-11
+
+### Documentation
+
+- USAGE.md: new "Delivery guarantees" section: in-memory delivery (lost on a crash; retries can run a listener
+  more than once), what each `publish` result means for sync and async listeners, start order vs. completion, and
+  a table of how retries, timeouts, `max_concurrent`, dead letters, middleware, panics, streams, shutdown and
+  `publish_after` interact.
+- Transactional events: state that `commit_with` is not an outbox (a crash after the commit loses the events).
+- README: new tagline (no longer "lightweight"), when to use something else; clearer crate description.
+
 ## [0.8.0] - 2026-12-11
 
 Upgrading from 0.7: see [MIGRATION.md](MIGRATION.md).

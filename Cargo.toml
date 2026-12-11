@@ -1,9 +1,9 @@
 [package]
 name = "jaeb"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 authors = ["linket <t.linke@pripares.com>"]
-description = "simple snapshot-driven event bus"
+description = "Typed in-process event bus for Tokio with ordered sync/async listeners, retries, dead letters and middleware"
 license = "MIT"
 repository = "https://github.com/LinkeTh/jaeb"
 keywords = ["event-bus", "tokio", "async", "pubsub", "snapshot"]

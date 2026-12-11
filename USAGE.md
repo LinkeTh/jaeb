@@ -8,6 +8,7 @@ Registry operations (`subscribe*`, `add_middleware`, `unsubscribe`, `stats`, `bu
 `publish*`, `wait_idle` and `shutdown` are `async`.
 
 - [Dispatch model](#dispatch-model)
+- [Delivery guarantees](#delivery-guarantees)
 - [Handlers and subscriptions](#handlers-and-subscriptions)
 - [Standalone macros (deprecated)](#standalone-macros-deprecated)
 - [Dependency injection](#dependency-injection)
@@ -85,6 +86,65 @@ JAEB is **not** a message broker: it does not provide persistence, replay, or cr
 If you need durable messaging, pair JAEB with an external queue for outbox-style patterns.
 
 Example: `examples/basic-pubsub` (sync and async listeners, `order`, closures).
+
+## Delivery guarantees
+
+JAEB delivers **in memory, inside one process**: nothing is written to disk and nothing is replayed. An event that
+was accepted but not yet handled is lost if the process crashes or is killed, or if `shutdown` times out
+(at most once per process). Within the process a listener can run **more than once** for one event: retries re-run
+it, and an async attempt that times out is cancelled mid-flight and retried, so its side effects may happen twice.
+Keep retried handlers idempotent.
+
+What the publisher knows when `publish(event).await` returns:
+
+| Returned | Sync listeners | Async listeners |
+|---|---|---|
+| `Ok(())` | all ran and succeeded (or were skipped by `condition`) | all were spawned, except those skipped by `condition` or dropped by `WhenFull::Drop`; none has necessarily started running or finished |
+| `Err(HandlerFailed)` | the earlier ones ran and succeeded; the failing one ran and failed (after its retries, or by panicking); later ones did not run | the ones ordered before the failing listener were spawned; later ones were not |
+| `Err(PermitTimeout)` | the ones ordered before the waiting async listener ran; later ones did not | the ones before it were spawned; it and all later ones were skipped |
+| `Err(MiddlewareRejected / MiddlewarePanicked)` | none ran | none was spawned |
+| `Err(UnsupportedEventType)` | none ran | none was spawned |
+| `Err(Stopped)` | none ran (the bus was stopped at entry) | none was spawned |
+
+After a `shutdown` that timed out, a `publish` that is still dispatching can also get `Stopped` partway through, like
+`PermitTimeout`. `publish_and_wait` returns the same errors, then waits until the async listeners it spawned have
+finished (retries and dead-letter delivery included), and adds `AsyncHandlersFailed`, `ShutdownTimeout` and
+`WouldDeadlock` (see [Dispatch model](#dispatch-model)). `publish_detached` reports a listener failure only in the
+log (`publish_detached.failed`).
+
+Ordering and concurrency:
+
+- **Order is start order.** Within one `publish`, listeners start in `order`. A sync listener finishes before the next
+  listener starts; async listeners run concurrently with everything after them, so they can finish in any order.
+- **Async listeners overlap.** Different async listeners of one event run at the same time, and so does one async
+  listener across several publishes, unless `max_concurrent` limits it.
+- **Publishers don't block each other.** Concurrent `publish` calls of the same type are not serialized, and there is
+  no ordering between them. Two publishes awaited one after the other by the same task run their sync listeners in
+  that order. With `max_concurrent_async` set, `publish` itself waits for a free permit.
+- **One publish sees one registry snapshot.** A listener that is unsubscribed while a publish is running still gets
+  that event; one subscribed meanwhile does not.
+- **Nested publishes run inline.** An async listener that awaits `publish` dispatches the follow-up right there,
+  inside its own task. A sync listener uses `publish_detached`, which runs the follow-up as a separate tracked task.
+- **Dropping the `publish` future** stops dispatch at its next `.await`. Listeners that have not started yet don't run;
+  async listeners that were already spawned keep running.
+
+How the features interact:
+
+| Situation | What happens |
+|---|---|
+| Listener fails and has retries | Only that listener retries, after the middleware ran once. A sync listener's retries (and their delays) happen inside `publish`. `non_retryable(e)` or a `retry_if` that returns `false` ends the retries early. |
+| Async listener times out | The attempt is cancelled at its next `.await` and fails with `HandlerTimedOut`, which is retried like any error. Sync listeners have no timeout. |
+| Retry while `max_concurrent` is full | The listener's slot (and the bus permit) is held for the whole task, retries and dead-letter delivery included, so a retry never waits for a slot again. |
+| Async listener fails terminally | A `DeadLetter` is delivered if the listener's `dead_letter` is on; the failure is always logged (`handler.failed`). A sync failure never becomes a dead letter: `publish` returns it. |
+| Dead-letter listener fails | Logged; it never produces another dead letter, and the other dead-letter listeners still run. |
+| Global middleware and dead letters | The `DeadLetter`s the bus delivers skip global middleware and wildcard listeners, so an allow-list cannot drop failure records. |
+| `WhenFull::Drop` listener is full | That listener skips the event (`handler.dropped` WARN); `publish` returns `Ok`, no dead letter. |
+| Handler or condition panics | The listener fails with `HandlerPanicked`; never retried. |
+| Middleware panics | `publish` fails with `MiddlewarePanicked` and no listener runs (during dead-letter delivery the dead letter is dropped and logged). A panic in an `after` hook is only logged. |
+| `stream()` reader is too slow | The stream's buffer drops its oldest events and the next item is `Err(Lagged { missed })`. Streams are lossy by design; use a listener when every event matters. |
+| `shutdown` while listeners run | Accepted events, retries, dead letters and follow-up publishes are drained until `shutdown_timeout`. Then the remaining async tasks are cancelled at their next `.await` (side effects may be half done, no dead letter) and `shutdown` returns `ShutdownTimeout`. |
+| `shutdown` while `publish_after` is pending | The pending event is cancelled, even if already due. |
+| Process crash after `commit_with` committed | The database transaction is committed but the events are **lost**. See [Transactional events](#transactional-events). |
 
 ## Handlers and subscriptions
 
@@ -810,6 +870,10 @@ already stopped and events are buffered, the transaction is rolled back instead 
 never committed without its events. Returning early drops both: the transaction rolls
 back and nothing is published. Other transaction types: implement `jaeb::DbTransaction` (`persistence` feature) on a
 newtype. The adapters live in the `jaeb-persistence` crate, which the features pull in.
+
+This is not an outbox: the events live only in memory. If the process crashes after the commit and before every
+listener ran, the data is committed and the events are lost. When every event must be delivered, write the
+events into the same transaction (an outbox table) and publish them from there.
 
 ## Graceful shutdown
 

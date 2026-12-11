@@ -7,7 +7,8 @@
 [![license](https://img.shields.io/crates/l/jaeb.svg)](https://github.com/LinkeTh/jaeb/blob/main/LICENSE)
 [![downloads](https://img.shields.io/crates/d/jaeb.svg)](https://crates.io/crates/jaeb)
 
-> A lightweight, in-process event bus for Tokio — snapshot-driven dispatch with retry, dead-letter, and middleware support.
+> A typed, in-process event bus for Tokio applications — snapshot-driven dispatch with per-listener retry, dead letters,
+> middleware and graceful shutdown.
 
 ### ✨ Highlights
 
@@ -31,18 +32,24 @@ Use JAEB when you need:
 
 Sync listeners run inline in `publish`; async listeners are spawned when their turn comes. A failing sync listener
 stops the later ones and is returned to the publisher; a failing async listener becomes a `DeadLetter`.
-JAEB is **not** a message broker: no persistence, replay, or cross-process delivery.
+JAEB is **not** a message broker: no persistence, replay, or cross-process delivery; an event not yet handled is
+lost on a crash (see [Delivery guarantees](https://github.com/LinkeTh/jaeb/blob/main/USAGE.md#delivery-guarantees)).
+
+Use something else when:
+
+- two Tokio tasks just need to pass values: `tokio::sync::broadcast` / `mpsc` are simpler
+- events must survive a crash or reach another process: use a broker (NATS, Kafka, ...) or an outbox table
 
 ## Installation
 
 ```toml
 [dependencies]
-jaeb = "0.8.0"
+jaeb = "0.8.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 Optional features (`metrics`, `trace`, `testing`, `persistence`, `sqlx`, deprecated `macros`) are listed under
-[Feature Flags](#feature-flags), e.g. `jaeb = { version = "0.8.0", features = ["metrics"] }`.
+[Feature Flags](#feature-flags), e.g. `jaeb = { version = "0.8.1", features = ["metrics"] }`.
 
 Upgrading from 0.7? See the [migration guide](https://github.com/LinkeTh/jaeb/blob/main/MIGRATION.md).
 
