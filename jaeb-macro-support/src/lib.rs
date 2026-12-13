@@ -142,7 +142,9 @@ impl Parse for PolicyAttrs {
                 }
                 "order" => {
                     let order = match value {
-                        Expr::Unary(ExprUnary { op: UnOp::Neg(_), expr, .. }) => int::<i32>(expr).map(|n| -n),
+                        // i64 so `-2147483648` fits: syn only folds `-N` into one literal when it is the last token.
+                        Expr::Unary(ExprUnary { op: UnOp::Neg(_), expr, .. }) => int::<i64>(expr)
+                            .and_then(|n| i32::try_from(-n).map_err(|_| syn::Error::new_spanned(value, "number too large to fit in target type"))),
                         _ => int(value),
                     };
                     set(&mut attrs.order, &key, span, order)?;
@@ -241,12 +243,25 @@ impl PolicyAttrs {
 
     /// Reject every subscription-policy attribute (anything but `name`), pointing at the first one.
     /// `target` names the listener kind, e.g. "dead-letter handlers".
+    // Signature kept: published jaeb-macros / summer-jaeb-macros 0.8.0 call it and resolve any 0.8.x of this crate.
     pub fn reject_subscription_policy(&self, target: &str) -> syn::Result<()> {
-        match self.spans.iter().find(|(k, _)| k != "name") {
-            Some((key, span)) => Err(syn::Error::new(
-                *span,
-                format!("`{key}` is not supported on {target}: they use a fixed subscription policy; only `name` is allowed"),
-            )),
+        self.reject_subscription_policy_except(target, &[])
+    }
+
+    /// Like [`Self::reject_subscription_policy`], but also allows the attributes in `allowed`.
+    pub fn reject_subscription_policy_except(&self, target: &str, allowed: &[&str]) -> syn::Result<()> {
+        match self.spans.iter().find(|(k, _)| k != "name" && !allowed.contains(&k.as_str())) {
+            Some((key, span)) => {
+                let (what, only) = if allowed.is_empty() {
+                    ("subscription", "only `name` is allowed".to_owned())
+                } else {
+                    ("failure", format!("only `name`, `{}` are allowed", allowed.join("`, `")))
+                };
+                Err(syn::Error::new(
+                    *span,
+                    format!("`{key}` is not supported on {target}: they use a fixed {what} policy; {only}"),
+                ))
+            }
             None => Ok(()),
         }
     }
@@ -386,7 +401,7 @@ pub fn check_signature(sig: &Signature, macro_name: &str, params_hint: &str) -> 
 }
 
 /// The event type `E` of the first parameter `event: &E`; `expected` (e.g. "`event: &EventType`")
-/// completes the error message.
+/// completes the error message. Expects a signature already checked by [`check_signature`].
 pub fn extract_event_type<'a>(sig: &'a Signature, expected: &str) -> syn::Result<&'a Type> {
     let Some(FnArg::Typed(event_pat_ty)) = sig.inputs.first() else {
         return Err(syn::Error::new_spanned(&sig.inputs, "first parameter must be the event (not `self`)"));
@@ -485,7 +500,7 @@ pub fn error_with_fn(func: &syn::ItemFn, err: &syn::Error) -> TokenStream {
 }
 
 /// The `fn name()` override for generated handler trait impls (absolute paths only).
-pub fn gen_name_method(name: Option<&str>) -> TokenStream {
+fn gen_name_method(name: Option<&str>) -> TokenStream {
     // `None` (`name = ""`): explicitly unnamed, not the generated struct's type name.
     let value = match name {
         Some(n) => quote! { ::core::option::Option::Some(#n) },
@@ -525,7 +540,7 @@ pub fn extract_wrapper_inner_type(ty: &Type, wrapper: &str) -> Option<Type> {
 }
 
 /// Extract `T` from `&T` (immutable references only).
-pub fn extract_ref_type(ty: &Type) -> Option<&Type> {
+fn extract_ref_type(ty: &Type) -> Option<&Type> {
     if let Type::Reference(syn::TypeReference { elem, mutability, .. }) = ty
         && mutability.is_none()
     {
@@ -564,7 +579,7 @@ pub fn call_ident_at_return_type(fn_ident: &syn::Ident, output: &syn::ReturnType
 }
 
 /// Check if a type is `&EventBus` (an immutable reference to `EventBus`).
-pub fn is_event_bus_ref_type(ty: &Type) -> bool {
+fn is_event_bus_ref_type(ty: &Type) -> bool {
     extract_ref_type(ty).is_some_and(|inner| last_segment_is(inner, "EventBus"))
 }
 
@@ -627,6 +642,9 @@ mod tests {
     fn parse_order_positive_and_negative() {
         assert_eq!(parse_attrs("order = 10").expect("should parse").order, Some(10));
         assert_eq!(parse_attrs("order = -3").expect("should parse").order, Some(-3));
+        let min = parse_attrs(r#"order = -2147483648, name = "x""#).expect("should parse");
+        assert_eq!(min.order, Some(i32::MIN));
+        assert!(parse_err(r#"order = -2147483649, name = "x""#).contains("too large"));
     }
 
     #[test]
@@ -646,6 +664,14 @@ mod tests {
                 .expect("should parse")
                 .reject_subscription_policy("x")
                 .is_ok()
+        );
+        let attrs = parse_attrs(r#"order = 1, retries = 2"#).expect("should parse");
+        assert!(
+            attrs
+                .reject_subscription_policy_except("x", &["order"])
+                .expect_err("retries rejected")
+                .to_string()
+                .contains("`retries`")
         );
         let err = parse_attrs(r#"name = "x", order = 1"#)
             .expect("should parse")

@@ -46,6 +46,23 @@ async fn db_commit_success_publishes() {
 }
 
 #[tokio::test]
+async fn listener_failure_after_db_commit_keeps_data() {
+    let (mut conn, bus, _seen) = setup().await;
+    bus.subscribe(sync_handler_fn::<OrderPlaced, _>(|_, _| Err("listener down".into())))
+        .expect("subscribe failing");
+    let mut tx = conn.begin().await.expect("begin");
+    let mut events = bus.transactional();
+    tx.execute("INSERT INTO orders (id) VALUES (1)").await.expect("insert");
+    events.publish(OrderPlaced).expect("buffer");
+
+    let err = events.commit_with(tx).await.expect_err("listener fails");
+    assert!(matches!(err, CommitError::Events(jaeb::EventBusError::HandlerFailed(_))), "got {err:?}");
+    assert!(err.is_committed());
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM orders").fetch_one(&mut conn).await.expect("count");
+    assert_eq!(count, 1, "the data is committed before the events are published");
+}
+
+#[tokio::test]
 async fn db_commit_failure_discards_events() {
     let (mut conn, bus, seen) = setup().await;
     let mut tx = conn.begin().await.expect("begin");
@@ -56,6 +73,7 @@ async fn db_commit_failure_discards_events() {
 
     let err = events.commit_with(tx).await.expect_err("commit must fail");
     assert!(matches!(err, CommitError::Database(_)), "got {err:?}");
+    assert!(!err.is_committed());
     assert_eq!(seen.load(Ordering::SeqCst), 0);
 }
 
@@ -70,6 +88,7 @@ async fn stopped_bus_rolls_back_instead_of_losing_events() {
 
     let err = events.commit_with(tx).await.expect_err("bus stopped");
     assert!(matches!(err, CommitError::Stopped), "got {err:?}");
+    assert!(!err.is_committed());
     assert_eq!(seen.load(Ordering::SeqCst), 0);
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM orders").fetch_one(&mut conn).await.expect("count");
     assert_eq!(count, 0, "the transaction must be rolled back");

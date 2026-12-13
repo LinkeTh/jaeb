@@ -1,4 +1,4 @@
-error: `retries` is not supported on DeadLetter listeners: they use a fixed subscription policy; only `name` is allowed
+error: `retries` is not supported on DeadLetter listeners: they use a fixed failure policy; only `name`, `order`, `condition` are allowed
  --> tests/compile_fail/policy_on_dead_letter.rs:6:18
   |
 6 | #[event_listener(retries = 1)]

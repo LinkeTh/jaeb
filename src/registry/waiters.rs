@@ -1,20 +1,23 @@
 use std::any::TypeId;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, PoisonError};
 use std::task::Waker;
 
 use tokio::sync::{Notify, oneshot};
 
 use super::types::EventType;
-use crate::sync::{AtomicUsize, Mutex, MutexGuard, Ordering};
+use crate::sync::{ArcSwap, Mutex, MutexGuard};
 
 /// Pending [`EventBus::next`](crate::EventBus::next) futures, [`EventBus::stream`](crate::EventBus::stream)s and
 /// test recorders, kept outside the registry snapshot so registering or dropping one is O(1) and never rebuilds the
 /// snapshot. Not listeners: hidden from `stats()`.
 #[derive(Default)]
 pub(crate) struct NextWaiters {
-    /// Total registered observers: lets a publish skip the lock when nobody observes.
-    count: AtomicUsize,
+    /// Every type observed since the last `clear` (a superset of `by_type`'s keys), grown under the lock: lets a
+    /// publish of a never-observed type skip the lock, even while other types are observed. Types are not removed
+    /// when their last observer goes, so a `next()` loop does not rewrite the set per event; a stale entry only
+    /// costs the lock (`wake` re-checks the map).
+    observed: ArcSwap<HashSet<TypeId>>,
     state: Mutex<WaiterState>,
 }
 
@@ -113,8 +116,9 @@ impl NextWaiters {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.count.load(Ordering::Acquire) == 0
+    /// Whether `event_type` has an observer. Lock-free; sees every `add` that returned before the call.
+    pub(crate) fn observes(&self, event_type: TypeId) -> bool {
+        self.observed.load().contains(&event_type)
     }
 
     /// Register an observer unless `stopped()` (checked under the lock, so nothing slips in after `clear`).
@@ -129,7 +133,12 @@ impl NextWaiters {
         let id = state.next_id;
         state.next_id += 1;
         state.by_type.entry(event_type).or_default().insert(id, observer);
-        self.count.fetch_add(1, Ordering::Release);
+        // Under the lock, so concurrent adds of different types cannot lose each other's insert.
+        if !self.observes(event_type) {
+            let mut observed = HashSet::clone(&self.observed.load());
+            observed.insert(event_type);
+            self.observed.store(Arc::new(observed));
+        }
         Some(id)
     }
 
@@ -140,9 +149,6 @@ impl NextWaiters {
         if observers.is_empty() {
             state.by_type.remove(&event_type);
         }
-        if removed.is_some() {
-            self.count.fetch_sub(1, Ordering::Release);
-        }
         drop(state);
         drop(removed);
     }
@@ -150,7 +156,7 @@ impl NextWaiters {
     /// Hand the event to every observer of its type. Called after middleware, before any listener runs. Each
     /// `next()` waiter takes exactly one event (the first publish to reach it removes it); sinks stay registered.
     pub(crate) fn wake(&self, event_type: TypeId, event: &EventType) {
-        if self.is_empty() {
+        if !self.observes(event_type) {
             return;
         }
         let mut state = self.lock();
@@ -167,7 +173,6 @@ impl NextWaiters {
         if observers.is_empty() {
             state.by_type.remove(&event_type);
         }
-        self.count.fetch_sub(once.len(), Ordering::Release);
         drop(state);
         for observer in once {
             if let Observer::Once(tx) = observer {
@@ -181,16 +186,18 @@ impl NextWaiters {
     pub(crate) fn clear(&self) {
         let mut state = self.lock();
         let all = std::mem::take(&mut state.by_type);
-        self.count.store(0, Ordering::Release);
+        self.observed.store(Arc::default());
         drop(state);
         drop(all);
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        let len = self.lock().by_type.values().map(HashMap::len).sum();
-        assert_eq!(len, self.count.load(Ordering::Acquire), "count matches the map");
-        len
+        let state = self.lock();
+        let types: HashSet<TypeId> = state.by_type.keys().copied().collect();
+        let observed: &HashSet<TypeId> = &self.observed.load();
+        assert!(types.is_subset(observed), "every type in the map is in the observed set");
+        state.by_type.values().map(HashMap::len).sum()
     }
 }
 

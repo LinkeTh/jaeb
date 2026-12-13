@@ -16,6 +16,7 @@ It provides:
   `summer-jaeb-macros`)
 - optional `metrics` feature passthrough to `jaeb/metrics`
 - optional `sqlx` feature: publish buffered events only after a `sqlx` transaction committed
+- optional `testing` feature: `bus.record::<E>()` for test assertions (forwards `jaeb/testing`)
 
 ## Installation
 
@@ -83,7 +84,7 @@ publish_permit_timeout_ms = 500
 All durations are in milliseconds. If the `[jaeb]` section is missing, defaults are used. An invalid section (wrong
 types or unknown keys) panics at startup.
 
-> **Migrating from 0.8:** `handler_timeout_secs` and `shutdown_timeout_secs` were renamed to
+> **Migrating from 0.7:** `handler_timeout_secs` and `shutdown_timeout_secs` were renamed to
 > `handler_timeout_ms` and `shutdown_timeout_ms` (values in milliseconds: `5` -> `5000`). The old keys are unknown keys
 > now, so a config that still uses them panics at startup.
 
@@ -126,9 +127,23 @@ async fn place_order(pool: &ConnectPool, bus: &EventBus, id: i64) -> Result<(), 
 The feature forwards jaeb's `sqlx` feature: `commit_with` is jaeb's own `TransactionalEvents::commit_with` (the
 adapters live in `jaeb-persistence`), so the same code works without summer, e.g. in plain axum.
 
+## Testing (`testing` feature)
+
+`bus.record::<E>()` (a `Recorder` of published events for test assertions) only exists with the `testing` feature;
+without it the compiler reports ``no method named `record` found for struct `EventBus` ``. Enable it for tests only:
+
+```toml
+[dev-dependencies]
+summer-jaeb = { version = "0.8", features = ["testing"] }
+```
+
+It forwards jaeb's `testing` feature (enabling it on your direct `jaeb` dependency works the same). See
+[Testing](https://github.com/LinkeTh/jaeb/blob/main/USAGE.md#testing) in jaeb's guide.
+
 ## Notes
 
-- `DeadLetter` listeners may be sync or `async` (async ones are awaited in the failing listener's task).
+- `DeadLetter` listeners may be sync or `async` (async ones are awaited in the failing listener's task). They accept
+  `name`, `order` and `condition`; failure policy attributes are rejected.
 - `#[event_listener]` requires an explicit return type (`-> HandlerResult`, or any alias of it).
 - `timeout_ms = N` sets a per-listener timeout (async listeners only).
 - `max_concurrent = N` limits an async listener to `N` invocations queued or running; while it is full `publish`

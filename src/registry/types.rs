@@ -49,7 +49,7 @@ pub(crate) struct ListenerEntry {
     pub condition: ErasedConditionFn,
     pub subscription_policy: SubscriptionPolicy,
     pub name: Option<&'static str>,
-    /// Per-listener `max_concurrent` slots (async listeners only); a full semaphore drops the event.
+    /// Per-listener `max_concurrent` slots (async listeners only); a full semaphore waits or drops the event, per `when_full`.
     pub limit: Option<Arc<tokio::sync::Semaphore>>,
     /// A [`subscribe_all`](crate::EventBus::subscribe_all) listener: its erased fns take an `AnyEvent`, which
     /// dispatch wraps around the event (see `handler_event`).

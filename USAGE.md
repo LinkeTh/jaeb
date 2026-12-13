@@ -519,7 +519,7 @@ With `#[event_listener]`: `condition = path::to_fn`.
   `HandlerFailed` (`HandlerPanicked`) and later listeners do not run; an async listener fails terminally (never
   retried) and emits a dead letter if enabled
 - dead-letter listeners honor `condition()` too (e.g. to filter on `dl.event.name()`); `DeadLetter` `#[event_listener]`s
-  do not accept the `condition` attribute
+  accept the `condition` and `order` attributes (the deprecated `#[dead_letter_handler]` does not)
 - keep conditions cheap and non-blocking: they run inline in `publish`
 
 ## Concurrency limits
@@ -867,8 +867,10 @@ async fn place_order(pool: &sqlx::PgPool, bus: &EventBus, id: i64) -> Result<(),
 A failed DB commit discards the events (`CommitError::Database`); after a successful one, the first publish error is
 `CommitError::Events` (the remaining events were still published, unless the bus stopped mid-commit). If the bus is
 already stopped and events are buffered, the transaction is rolled back instead (`CommitError::Stopped`), so data is
-never committed without its events. Returning early drops both: the transaction rolls
-back and nothing is published. Other transaction types: implement `jaeb::DbTransaction` (`persistence` feature) on a
+never committed without its events. `CommitError::is_committed()` is `true` only for `Events`: the data is saved, so an
+HTTP handler should log it and still answer success (an error response makes the client retry a write that already
+happened); after `Events(Stopped)` the remaining events are lost. Returning early drops both: the transaction rolls back
+and nothing is published. Other transaction types: implement `jaeb::DbTransaction` (`persistence` feature) on a
 newtype. The adapters live in the `jaeb-persistence` crate, which the features pull in.
 
 This is not an outbox: the events live only in memory. If the process crashes after the commit and before every

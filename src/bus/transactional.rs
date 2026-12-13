@@ -56,6 +56,8 @@ impl EventBus {
         TransactionalEvents {
             bus: self.clone(),
             pending: Vec::new(),
+            commit_started: false,
+            in_flight: false,
         }
     }
 }
@@ -75,6 +77,10 @@ impl EventBus {
 pub struct TransactionalEvents {
     pub(crate) bus: EventBus,
     pending: Vec<PendingPublish>,
+    /// Set by `commit`: from then on `pending` holds the not-yet-published events in reverse order.
+    commit_started: bool,
+    /// An event popped from `pending` whose publish has not returned yet (dropped mid-dispatch, it may be partly delivered).
+    in_flight: bool,
 }
 
 impl TransactionalEvents {
@@ -115,24 +121,33 @@ impl TransactionalEvents {
     /// `discarded` count) and the first error is returned.
     ///
     /// Not cancel-safe: if the returned future is dropped midway, the events not
-    /// yet published are discarded.
+    /// yet published are discarded (logged at WARN as `transactional.commit_cancelled`
+    /// with the `discarded` count, and `in_flight = true` if an event was mid-publish
+    /// and may have reached only some listeners).
     ///
     /// # Errors
     ///
     /// The first error returned by [`EventBus::publish`] for a buffered event.
     pub async fn commit(mut self) -> Result<(), EventBusError> {
-        let pending = std::mem::take(&mut self.pending);
-        let total = pending.len();
+        // Unpublished events stay in `self.pending` so `Drop` sees them if this future is dropped.
+        self.commit_started = true;
+        self.pending.reverse();
         let mut first_err = None;
-        for (index, publish) in pending.into_iter().enumerate() {
-            let Err(err) = publish(&self.bus).await else { continue };
+        let mut index = 0;
+        while let Some(publish) = self.pending.pop() {
+            self.in_flight = true;
+            let result = publish(&self.bus).await;
+            self.in_flight = false;
+            index += 1;
+            let Err(err) = result else { continue };
             let stopped = matches!(err, EventBusError::Stopped);
             if first_err.is_some() || stopped {
-                let discarded = if stopped { total - index - 1 } else { 0 };
-                warn!(error = %err, index, discarded, "transactional.publish_failed");
+                let discarded = if stopped { self.pending.len() } else { 0 };
+                warn!(error = %err, index = index - 1, discarded, "transactional.publish_failed");
             }
             first_err.get_or_insert(err);
             if stopped {
+                self.pending.clear(); // already logged with the `discarded` count
                 break;
             }
         }
@@ -145,7 +160,13 @@ impl TransactionalEvents {
 
 impl Drop for TransactionalEvents {
     fn drop(&mut self) {
-        if !self.pending.is_empty() {
+        if self.commit_started && (self.in_flight || !self.pending.is_empty()) {
+            warn!(
+                discarded = self.pending.len(),
+                in_flight = self.in_flight,
+                "transactional.commit_cancelled"
+            );
+        } else if !self.pending.is_empty() {
             debug!(count = self.pending.len(), "transactional.discarded");
         }
     }

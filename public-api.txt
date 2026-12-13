@@ -6,6 +6,8 @@ pub use jaeb::handler
 pub jaeb::CommitError::Database(DbErr)
 pub jaeb::CommitError::Events(jaeb::EventBusError)
 pub jaeb::CommitError::Stopped
+impl<DbErr> jaeb::CommitError<DbErr>
+pub fn jaeb::CommitError<DbErr>::is_committed(&self) -> bool
 impl<DbErr: core::error::Error + 'static> core::error::Error for jaeb::CommitError<DbErr>
 pub fn jaeb::CommitError<DbErr>::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
 impl<DbErr: core::fmt::Debug> core::fmt::Debug for jaeb::CommitError<DbErr>

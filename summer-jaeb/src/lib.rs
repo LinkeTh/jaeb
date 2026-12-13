@@ -1,3 +1,6 @@
+// docs.rs: label every feature-gated item with the feature it needs.
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 mod config;
 
 use std::time::Duration;

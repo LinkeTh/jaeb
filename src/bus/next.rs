@@ -155,6 +155,9 @@ mod tests {
         bus.publish(Ping).await.expect("publish");
         assert_eq!(bus.inner.waiters.len(), 0, "woken waiter removed by the publish");
         resolved.await.expect("next");
-        assert!(bus.inner.waiters.is_empty(), "fast-path count back to zero");
+        assert!(
+            bus.inner.waiters.observes(std::any::TypeId::of::<Ping>()),
+            "observed types stay marked until shutdown"
+        );
     }
 }

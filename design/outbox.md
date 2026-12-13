@@ -67,6 +67,8 @@ The key is a stable string chosen by the user (renaming a Rust type must not orp
 2. `store.append(&mut tx, records)` inside the transaction (`CommitError::Outbox`).
 3. Stopped-bus check as in `commit_with` (rolls back, `CommitError::Stopped`).
 4. `tx.commit()` (`CommitError::Database`).
+   All variants above fail before the commit, so `CommitError::is_committed()` stays `false` for them; a variant for a
+   failure after `tx.commit()` must be added to `is_committed()`.
 5. Publish all buffered events in order, as `commit()` does.
 6. For each durable record whose publish succeeded (`publish_and_wait`-style completion for async listeners, so
    "published" means "handled"), `store.mark_published(id)`; failures are left pending for the relay.

@@ -1,6 +1,6 @@
 [package]
 name = "jaeb"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2024"
 authors = ["linket <t.linke@pripares.com>"]
 description = "Typed in-process event bus for Tokio with ordered sync/async listeners, retries, dead letters and middleware"
@@ -10,7 +10,7 @@ keywords = ["event-bus", "tokio", "async", "pubsub", "snapshot"]
 categories = ["asynchronous", "concurrency"]
 readme = "README.md"
 rust-version = "1.96"
-exclude = ["grafana.png", "visualizer.png", "AGENTS.md", ".github/", ".dockerignore", "design/", "public-api*.txt"]
+exclude = ["grafana.png", "visualizer.png", "CLAUDE.md", "PUBLISH.md", ".github/", ".dockerignore", "design/", "public-api*.txt"]
 
 [lib]
 path = "src/lib.rs"
@@ -65,8 +65,9 @@ trace = []
 testing = []
 
 [package.metadata.docs.rs]
-# Document feature-gated items too (the macros, metrics, trace).
+# Document feature-gated items too, each labelled with its feature (`doc_cfg` in src/lib.rs).
 all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dev-dependencies]
 tokio = { version = "1.51", features = ["full", "test-util"] }

@@ -1,6 +1,6 @@
 [package]
 name = "summer-jaeb"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 authors = ["linket <t.linke@pripares.com>"]
 description = "summer-rs plugin for the jaeb snapshot-driven event bus"
@@ -16,10 +16,17 @@ default = []
 metrics = ["jaeb/metrics"]
 # `TransactionalEvents::commit_with(tx)` for `sqlx::Transaction` (forwards jaeb's `sqlx` feature).
 sqlx = ["jaeb/sqlx"]
+# `EventBus::record()` for test assertions (forwards jaeb's `testing` feature).
+testing = ["jaeb/testing"]
+
+[package.metadata.docs.rs]
+# Document the feature-gated re-exports too, each labelled with its feature (`doc_cfg` in src/lib.rs).
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-jaeb = { version = "0.8", path = ".." }
-summer-jaeb-macros = { version = "0.8", path = "../summer-jaeb-macros" }
+jaeb = { version = "0.8.2", path = ".." }
+summer-jaeb-macros = { version = "0.8.1", path = "../summer-jaeb-macros" }
 summer = "0.7"
 inventory = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -29,3 +36,4 @@ tracing = { version = "0.1", features = ["std", "log"] }
 [dev-dependencies]
 serde_json = "1"
 trybuild = "1"
+tokio = { version = "1.51", features = ["macros", "rt", "sync"] }

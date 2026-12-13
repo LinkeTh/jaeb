@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-13
+
+### Added
+
+- `CommitError::is_committed()`: `true` only for `Events` (the database commit succeeded, only a publish failed), so
+  callers can tell a saved write from a failed one without matching every variant.
+- summer-jaeb: `testing` feature, forwarding `jaeb/testing` (`EventBus::record()`), documented in its README.
+- summer-jaeb: `#[event_listener]` accepts `order` and `condition` on `DeadLetter` listeners (the runtime already
+  honoured both), so dead-letter listeners can be ordered and filtered.
+
+### Documentation
+
+- docs.rs labels feature-gated items with the feature they need (`doc_cfg`), for jaeb and summer-jaeb; summer-jaeb's
+  docs.rs build now enables all features, so its `sqlx` re-exports are documented.
+- `commit_with` is documented as not cancel-safe after the database commit (spawn it if the caller can be cancelled).
+- `publish` docs no longer claim that events with no listeners are dropped without allocating.
+
+### Performance
+
+- An active `stream()`, `next()` or recorder for one event type no longer makes publishes of other event types take the
+  observer lock (nor lose the no-listener fast path).
+
+### Fixed
+
+- Dropping a `TransactionalEvents::commit` / `commit_with` future mid-publish no longer loses the unpublished events
+  silently: they are logged at WARN as `transactional.commit_cancelled` with a `discarded` count (and `in_flight`
+  when an event was cancelled mid-publish).
+- `#[event_listener(order = -2147483648, ..)]` (i32::MIN followed by another attribute) now compiles.
+
 ## [0.8.1] - 2026-12-11
 
 ### Documentation

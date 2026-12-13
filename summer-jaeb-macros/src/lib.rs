@@ -16,7 +16,7 @@ use quote::quote;
 use syn::ext::IdentExt;
 use syn::{ItemFn, parse_macro_input};
 
-use codegen::{gen_handler_impl, gen_stateful_structs, gen_stateless_structs, gen_subscribe_call};
+use codegen::{gen_handler_impl, gen_structs, gen_subscribe_call};
 use jaeb_macro_support::{PolicyAttrs, borrow_wrapper_params, call_ident_at_return_type, check_signature, extract_event_type, is_dead_letter_type};
 use validate::parse_state_params;
 
@@ -150,10 +150,9 @@ fn expand_event_listener(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<TokenS
     // Check if this is a DeadLetter listener (last path segment is "DeadLetter")
     let is_dead_letter = is_dead_letter_type(event_ty);
 
-    // Subscription policy attributes are not supported on DeadLetter listeners
-    // (subscribe_dead_letters hard-codes its own policy with dead_letter: false)
+    // DeadLetter listeners take no failure policy (a failing one is only logged); `order` and `condition` apply.
     if is_dead_letter {
-        attrs.reject_subscription_policy("DeadLetter listeners")?;
+        attrs.reject_subscription_policy_except("DeadLetter listeners", &["order", "condition"])?;
     }
 
     if !is_dead_letter && !is_async {
@@ -162,7 +161,6 @@ fn expand_event_listener(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<TokenS
 
     // Parse remaining parameters as Component state
     let (state_params, bus_pos) = parse_state_params(&func.sig.inputs)?;
-    let has_state = !state_params.is_empty();
 
     if is_dead_letter && bus_pos.is_some() {
         return Err(syn::Error::new_spanned(
@@ -176,21 +174,9 @@ fn expand_event_listener(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<TokenS
     // Listener name: the `name` attribute, else the function name; `name = ""` opts out.
     let handler_trait_impl = gen_handler_impl(is_async, event_ty, &call_ident, &state_params, &attrs, bus_pos);
 
-    let subscribe_call = gen_subscribe_call(event_ty, is_dead_letter, &attrs, &fn_name_str, has_state);
+    let subscribe_call = gen_subscribe_call(event_ty, &attrs, &fn_name_str);
 
-    let (handler_struct, registrar_struct, inventory_submit) = if has_state {
-        gen_stateful_structs(&state_params, &fn_name_str, &subscribe_call)
-    } else {
-        gen_stateless_structs(&subscribe_call, &handler_trait_impl)
-    };
-
-    // For stateful, handler_trait_impl is separate from registrar
-    let handler_impl_in_const = if has_state {
-        handler_trait_impl
-    } else {
-        // Already included in gen_stateless_structs
-        quote! {}
-    };
+    let (handler_struct, registrar_struct, inventory_submit) = gen_structs(&state_params, &fn_name_str, &subscribe_call);
 
     // `Component<T>` params become `Component<&T>`: the listener lends its fields instead of cloning per event.
     let mut func = func;
@@ -202,7 +188,7 @@ fn expand_event_listener(attrs: PolicyAttrs, func: ItemFn) -> syn::Result<TokenS
 
         const _: () = {
             #handler_struct
-            #handler_impl_in_const
+            #handler_trait_impl
             #registrar_struct
             #inventory_submit
         };

@@ -310,3 +310,54 @@ async fn retry_log_with_max_retries_usize_max_does_not_overflow() {
         "expected warn-level handler.retry, got {captured:?}"
     );
 }
+
+// A commit future dropped mid-publish (here: waiting for a `max_concurrent` slot) must not lose the
+// remaining events silently, even when the one in flight is the last: the drop is logged at WARN.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn cancelled_commit_logs_discarded_events() {
+    #[derive(Clone)]
+    struct Slow;
+
+    let (captured, _guard) = capture();
+    let bus = EventBus::builder().build().expect("valid config");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let handled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (g, h) = (Arc::clone(&gate), Arc::clone(&handled));
+    let _ = bus
+        .subscribe_with_policy(
+            move |_: Slow, _: EventBus| {
+                let (g, h) = (Arc::clone(&g), Arc::clone(&h));
+                async move {
+                    h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    g.notified().await; // holds the only slot
+                    HandlerResult::Ok(())
+                }
+            },
+            SubscriptionPolicy::default().with_max_concurrent(1),
+        )
+        .expect("subscribe");
+
+    let mut events = bus.transactional();
+    events.publish(Slow).expect("buffer");
+    // The last event: cancelled while in flight, `pending` is already empty, and it must still be reported.
+    events.publish(Slow).expect("buffer"); // waits for the slot
+    tokio::time::timeout(std::time::Duration::from_secs(1), events.commit())
+        .await
+        .expect_err("commit blocks on the second event and is cancelled");
+
+    gate.notify_one();
+    bus.shutdown().await.expect("shutdown");
+    assert_eq!(
+        handled.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only the first event was dispatched"
+    );
+
+    let captured = captured.lock().expect("lock captured");
+    assert!(
+        captured
+            .iter()
+            .any(|(level, msg)| *level == Level::WARN && msg == "transactional.commit_cancelled"),
+        "expected warn-level transactional.commit_cancelled, got {captured:?}"
+    );
+}

@@ -28,7 +28,7 @@ impl EventBus {
     /// spawned keep running. No dead letter is emitted for a failing sync listener.
     ///
     /// Events with no registered listeners (and no global middleware) are
-    /// dropped without allocating; this is logged as a debug-level `publish.no_listener` event.
+    /// dropped without dispatching; this is logged as a debug-level `publish.no_listener` event.
     ///
     /// # Errors
     ///
@@ -293,7 +293,7 @@ impl EventBus {
         // only (a swap meanwhile pays the guard's debt; past 8 per thread, arc-swap falls back to a full load).
         let snapshot = self.inner.snapshot.load();
         let slot = snapshot.slot_for(TypeId::of::<E>());
-        if slot.is_none() && snapshot.global_middlewares.is_empty() && self.inner.waiters.is_empty() {
+        if slot.is_none() && snapshot.global_middlewares.is_empty() && !self.inner.waiters.observes(TypeId::of::<E>()) {
             debug!(event = std::any::type_name::<E>(), "publish.no_listener");
             // `run_middlewares` counts every other publish; this one never reaches it.
             #[cfg(feature = "metrics")]

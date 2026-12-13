@@ -16,10 +16,42 @@ pub enum CommitError<DbErr> {
     /// The bus was already stopped, so the transaction was rolled back (dropped uncommitted) and no
     /// buffered event was published: committing would have saved the data and lost its events.
     Stopped,
-    /// The database commit succeeded, but publishing a buffered event failed.
+    /// The database commit succeeded, but publishing a buffered event failed. The data **is saved**:
+    /// don't report this as a failed write (see [`is_committed`](Self::is_committed)).
     /// Holds the first publish error; the remaining events were still published, except after
     /// [`EventBusError::Stopped`] (the bus stopped mid-commit): then the rest were discarded.
     Events(EventBusError),
+}
+
+impl<DbErr> CommitError<DbErr> {
+    /// Whether the database transaction was committed despite the error: `true` only for
+    /// [`Events`](Self::Events).
+    ///
+    /// Branch on this rather than treating every error as a failed write: answering an error for a
+    /// saved write makes the client retry a write that already happened. With `Events(Stopped)` (the
+    /// bus stopped mid-commit) the data is saved but the remaining events are lost for good.
+    ///
+    /// ```rust
+    /// # use jaeb::CommitError;
+    /// fn status(result: Result<(), CommitError<std::io::Error>>) -> u16 {
+    ///     match result {
+    ///         Ok(()) => 200,
+    ///         // Saved; only a listener missed the event. Log it and report success.
+    ///         Err(err) if err.is_committed() => {
+    ///             eprintln!("{err}");
+    ///             200
+    ///         }
+    ///         // Database error or stopped bus: nothing was saved.
+    ///         Err(_) => 500,
+    ///     }
+    /// }
+    ///
+    /// assert_eq!(status(Err(CommitError::Events(jaeb::EventBusError::Stopped))), 200);
+    /// assert_eq!(status(Err(CommitError::Stopped)), 500);
+    /// ```
+    pub fn is_committed(&self) -> bool {
+        matches!(self, Self::Events(_))
+    }
 }
 
 impl<DbErr: fmt::Display> fmt::Display for CommitError<DbErr> {
@@ -55,6 +87,12 @@ impl TransactionalEvents {
     /// publishes are still accepted) and events are buffered, `tx` is dropped uncommitted (rolled back)
     /// and [`CommitError::Stopped`] is returned, so the data is never saved without its events. A bus
     /// that stops between the database commit and the publishes still yields `CommitError::Events(Stopped)`.
+    ///
+    /// Not cancel-safe after the database commit: if the returned future is dropped while the
+    /// events are being published (request timeout, `tokio::time::timeout`, `select!`), the data
+    /// stays committed but the events not yet published are discarded (logged at WARN as
+    /// `transactional.commit_cancelled`). If the caller can be cancelled, run it in
+    /// `tokio::spawn` and await the `JoinHandle`.
     ///
     /// Works with any [`DbTransaction`]: the `sqlx` feature implements it for `sqlx::Transaction`,
     /// so it fits plain axum handlers as well as summer-rs.

@@ -34,63 +34,22 @@ pub(crate) fn gen_handler_impl(
 // ── Subscribe call generation ────────────────────────────────────────────────
 
 /// Generate the subscribe call for the registrar's `register` method.
-pub(crate) fn gen_subscribe_call(event_ty: &Type, is_dead_letter: bool, attrs: &PolicyAttrs, fn_name_str: &str, has_state: bool) -> TokenStream2 {
-    let handler_expr = if has_state {
-        // State resolved at register-time, construct the listener with fields
-        quote! { __jaeb_handler }
-    } else {
-        quote! { __JaebListener }
-    };
-
+/// The listener is the `__jaeb_handler` local the registrar builds (state resolved at register time).
+/// `DeadLetter` listeners go through the same call: the bus forces their `dead_letter` off.
+pub(crate) fn gen_subscribe_call(event_ty: &Type, attrs: &PolicyAttrs, fn_name_str: &str) -> TokenStream2 {
     let subscribe_msg = format!("summer-jaeb: failed to subscribe listener '{fn_name_str}'");
-
-    if is_dead_letter {
-        // DeadLetter listeners always use subscribe_dead_letters (sync or async)
-        quote! {
-            let _sub = __jaeb_bus.subscribe_dead_letters(#handler_expr)
-                .expect(#subscribe_msg);
-        }
-    } else {
-        let policy = attrs.gen_subscription_policy();
-        quote! {
-            let _sub = __jaeb_bus.subscribe_with_policy::<#event_ty, _, _>(#handler_expr, #policy)
-                .expect(#subscribe_msg);
-        }
+    let policy = attrs.gen_subscription_policy();
+    quote! {
+        let _sub = __jaeb_bus.subscribe_with_policy::<#event_ty, _, _>(__jaeb_handler, #policy)
+            .expect(#subscribe_msg);
     }
 }
 
 // ── Struct generation ────────────────────────────────────────────────────────
 
-/// Generate structs for stateless listeners (no Component params).
-/// Single `__JaebListener` struct implements both the handler trait and `TypedListenerRegistrar`.
-pub(crate) fn gen_stateless_structs(subscribe_call: &TokenStream2, handler_trait_impl: &TokenStream2) -> (TokenStream2, TokenStream2, TokenStream2) {
-    let handler_struct = quote! {
-        struct __JaebListener;
-
-        #handler_trait_impl
-    };
-
-    let registrar_struct = quote! {
-        impl ::summer_jaeb::_private::TypedListenerRegistrar for __JaebListener {
-            fn register(&self, __jaeb_bus: &::jaeb::EventBus, _: &::summer::app::AppBuilder) {
-                #subscribe_call
-            }
-        }
-    };
-
-    let inventory_submit = quote! {
-        ::summer_jaeb::_private::inventory::submit! {
-            &__JaebListener as &dyn ::summer_jaeb::_private::TypedListenerRegistrar
-        }
-    };
-
-    // handler_struct already contains the trait impl, so handler_impl_in_const will be empty
-    (handler_struct, registrar_struct, inventory_submit)
-}
-
-/// Generate structs for stateful listeners (with Component params).
-/// Separate `__JaebListener` (with state fields) and `__JaebRegistrar` (stateless, submitted to inventory).
-pub(crate) fn gen_stateful_structs(
+/// Generate the structs: `__JaebListener` (one field per Component param, possibly none) and
+/// `__JaebRegistrar` (stateless, submitted to inventory).
+pub(crate) fn gen_structs(
     state_params: &[StateParam],
     fn_name_str: &str,
     subscribe_call: &TokenStream2,

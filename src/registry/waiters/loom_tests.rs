@@ -1,4 +1,4 @@
-//! Loom models of the observer store (`next()` waiters, stream/recorder sinks) and its atomic count fast path.
+//! Loom models of the observer store (`next()` waiters, stream/recorder sinks) and its lock-free observed-types fast path.
 //! Run: `RUSTFLAGS="--cfg jaeb_loom" cargo test --release --lib loom_tests` (see `crate::sync`).
 
 use std::any::TypeId;
@@ -39,7 +39,7 @@ fn add_never_slips_in_after_clear() {
 }
 
 /// Two publishes and the future's own unregister race for one `next()` waiter: it gets at most one event,
-/// and the count matches the map (no double decrement).
+/// and the map holds no type missing from the observed set.
 #[test]
 fn first_publish_wins() {
     loom::model(|| {
@@ -56,7 +56,7 @@ fn first_publish_wins() {
         for publisher in publishers {
             publisher.join().expect("thread");
         }
-        assert_eq!(waiters.len(), 0, "count and map agree");
+        assert_eq!(waiters.len(), 0, "observer left behind; observed set covers the map");
         // Either a publish took it first (one event), or the unregister did (closed).
         if let Ok(got) = rx.try_recv() {
             assert!(matches!(got.downcast_ref::<u32>(), Some(1 | 2)));
@@ -64,7 +64,7 @@ fn first_publish_wins() {
     });
 }
 
-/// The lock-free `is_empty` fast path never skips a sink whose registration happened before the publish.
+/// The lock-free `observes` fast path never skips a sink whose registration happened before the publish.
 #[test]
 fn wake_sees_completed_add() {
     loom::model(|| {

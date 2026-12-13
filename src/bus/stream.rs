@@ -173,10 +173,17 @@ mod tests {
         let bus = EventBus::builder().build().expect("build bus");
         let stream = bus.stream::<Ping>();
         assert_eq!(bus.inner.waiters.len(), 1, "stream registered on call");
+        assert!(
+            !bus.inner.waiters.observes(std::any::TypeId::of::<u8>()),
+            "other types keep the lock-free fast path"
+        );
         assert!(bus.inner.snapshot.load().by_type.is_empty(), "stream never touches the snapshot");
         bus.publish(Ping).await.expect("publish");
         assert_eq!(bus.inner.waiters.len(), 1, "a stream stays registered after an event");
         drop(stream);
-        assert!(bus.inner.waiters.is_empty(), "fast-path count back to zero");
+        assert!(
+            bus.inner.waiters.observes(std::any::TypeId::of::<Ping>()),
+            "observed types stay marked until shutdown"
+        );
     }
 }

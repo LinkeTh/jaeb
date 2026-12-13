@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// docs.rs: label every feature-gated item with the feature it needs.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![doc = include_str!("../README.md")]
 
 pub(crate) mod bus;
