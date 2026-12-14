@@ -1,6 +1,6 @@
 [package]
 name = "summer-jaeb"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2024"
 authors = ["linket <t.linke@pripares.com>"]
 description = "summer-rs plugin for the jaeb snapshot-driven event bus"
@@ -28,6 +28,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 jaeb = { version = "0.8.2", path = ".." }
 summer-jaeb-macros = { version = "0.8.1", path = "../summer-jaeb-macros" }
 summer = "0.7"
+# Not used directly. serde-toml-merge 0.3.12 moved to toml 1 in a patch release, which breaks summer 0.7.2 (toml 0.9).
+# shortcut: exact pin; drop it once summer or serde-toml-merge ships a fix.
+serde-toml-merge = "=0.3.11"
 inventory = "0.3"
 serde = { version = "1", features = ["derive"] }
 schemars = "1"

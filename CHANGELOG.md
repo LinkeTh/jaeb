@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- summer-jaeb 0.8.2: pins `serde-toml-merge` to `=0.3.11`. Its 0.3.12 release moved to `toml` 1, so a fresh
+  `cargo add summer-jaeb` pulled it in and `summer` 0.7.2 failed to compile (E0308, mismatched `toml::map::Map`).
+
 ## [0.8.3] - 2026-12-14
 
 ### Fixed

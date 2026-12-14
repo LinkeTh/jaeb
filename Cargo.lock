@@ -3946,12 +3946,13 @@ dependencies = [
 
 [[package]]
 name = "summer-jaeb"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "inventory",
  "jaeb",
  "schemars",
  "serde",
+ "serde-toml-merge",
  "serde_json",
  "summer",
  "summer-jaeb-macros",
