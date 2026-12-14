@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-14
+
+### Fixed
+
+- `shutdown()` now drops every listener and middleware once its drain ends (also after a `ShutdownTimeout`). A listener
+  that holds a clone of the bus (e.g. app state with the bus and a DB pool) used to keep the bus, and everything it
+  captured, alive forever after shutdown. `stats()` still reports the subscriptions the bus had.
+
 ## [0.8.2] - 2026-12-13
 
 ### Added

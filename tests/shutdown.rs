@@ -784,3 +784,123 @@ async fn publish_back_through_other_bus_dispatch_is_accepted_during_drain() {
         "the follow-up must be delivered before shutdown returns"
     );
 }
+
+/// Holds a clone of the bus (the user-side listener -> bus cycle) and a token to observe its own drop.
+struct HoldsBus {
+    _bus: EventBus,
+    token: Arc<()>,
+}
+
+impl SyncEventHandler<Work> for HoldsBus {
+    fn handle(&self, _event: &Work, _bus: &EventBus) -> HandlerResult {
+        Ok(())
+    }
+}
+
+impl EventHandler<Work> for HoldsBus {
+    async fn handle(&self, _event: &Work, _bus: &EventBus) -> HandlerResult {
+        Ok(())
+    }
+}
+
+impl SyncMiddleware<jaeb::AnyEvent> for HoldsBus {
+    fn process(&self, _event: &jaeb::AnyEvent) -> jaeb::MiddlewareDecision {
+        jaeb::MiddlewareDecision::Continue
+    }
+}
+
+fn holds_bus(bus: &EventBus, token: &Arc<()>) -> HoldsBus {
+    HoldsBus {
+        _bus: bus.clone(),
+        token: Arc::clone(token),
+    }
+}
+
+#[tokio::test]
+async fn shutdown_drops_listeners_and_middleware_that_hold_the_bus() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let token = Arc::new(());
+
+    let _sync = bus.subscribe::<Work, _, jaeb::SyncMode>(holds_bus(&bus, &token)).expect("subscribe sync");
+    let _async = bus
+        .subscribe::<Work, _, jaeb::AsyncMode>(holds_bus(&bus, &token))
+        .expect("subscribe async");
+    let _wildcard = bus
+        .subscribe_all({
+            let held = holds_bus(&bus, &token);
+            move |_event: &jaeb::AnyEvent, _bus: &EventBus| {
+                let _ = &held.token;
+                Ok(())
+            }
+        })
+        .expect("subscribe_all");
+    let _middleware = bus
+        .add_middleware::<jaeb::AnyEvent, _, _>(holds_bus(&bus, &token))
+        .expect("add middleware");
+    bus.publish(Work { value: 1 }).await.expect("publish");
+    assert_eq!(Arc::strong_count(&token), 5, "four handlers hold the token before shutdown");
+
+    bus.shutdown().await.expect("shutdown");
+
+    assert_eq!(Arc::strong_count(&token), 1, "shutdown must drop every listener and middleware");
+    assert_eq!(
+        bus.stats().total_subscriptions(),
+        3,
+        "stats still report the subscriptions after shutdown"
+    );
+    assert_eq!(bus.stats().global_middlewares, 1, "stats still report the middleware after shutdown");
+}
+
+#[tokio::test]
+async fn shutdown_drops_listeners_after_a_timeout() {
+    let bus = EventBus::builder()
+        .shutdown_timeout(Duration::from_millis(50))
+        .build()
+        .expect("valid config");
+    let token = Arc::new(());
+    let _held = bus
+        .subscribe::<Work, _, jaeb::SyncMode>(holds_bus(&bus, &token))
+        .expect("subscribe holder");
+    let _slow = bus
+        .subscribe(VerySlowAsync {
+            done: Arc::new(AtomicUsize::new(0)),
+        })
+        .expect("subscribe slow");
+    bus.publish(Work { value: 1 }).await.expect("publish");
+
+    let err = bus.shutdown().await.expect_err("slow listener must time out");
+    assert!(matches!(err, EventBusError::ShutdownTimeout), "unexpected error: {err:?}");
+    assert_eq!(Arc::strong_count(&token), 1, "a timed-out shutdown must still drop the listeners");
+}
+
+/// Owns the guard of its own subscription: dropping it after shutdown unsubscribes, which must not deadlock.
+struct OwnsGuard {
+    _guard: std::sync::Mutex<Option<jaeb::SubscriptionGuard>>,
+    token: Arc<()>,
+}
+
+impl SyncEventHandler<Work> for OwnsGuard {
+    fn handle(&self, _event: &Work, _bus: &EventBus) -> HandlerResult {
+        let _ = &self.token;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn shutdown_drops_a_listener_that_owns_a_subscription_guard() {
+    let bus = EventBus::builder().build().expect("valid config");
+    let token = Arc::new(());
+    let other = bus.subscribe(NoOpSync).expect("subscribe other").into_guard();
+    let _owner = bus
+        .subscribe(OwnsGuard {
+            _guard: std::sync::Mutex::new(Some(other)),
+            token: Arc::clone(&token),
+        })
+        .expect("subscribe owner");
+
+    tokio::time::timeout(Duration::from_secs(1), bus.shutdown())
+        .await
+        .expect("shutdown must not deadlock on a guard dropped with its listener")
+        .expect("shutdown");
+    assert_eq!(Arc::strong_count(&token), 1, "the listener owning the guard is dropped");
+}

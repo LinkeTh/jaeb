@@ -1,6 +1,6 @@
 [package]
 name = "jaeb"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2024"
 authors = ["linket <t.linke@pripares.com>"]
 description = "Typed in-process event bus for Tokio with ordered sync/async listeners, retries, dead letters and middleware"

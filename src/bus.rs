@@ -327,6 +327,10 @@ impl EventBus {
     ///    configured otherwise) passes, remaining async tasks are
     ///    aborted mid-run (at their next `.await`, so their side effects may be half done)
     ///    and shutdown returns [`EventBusError::ShutdownTimeout`].
+    /// 5. Every listener and middleware is dropped (the bus can never call them again), so
+    ///    a listener that holds a clone of the bus no longer keeps it alive.
+    ///    [`stats`](Self::stats) still reports the subscriptions the bus had. This happens only
+    ///    when a `shutdown` call runs to the end: a cancelled call leaves them registered.
     ///
     /// `shutdown` may be called more than once or concurrently: every call
     /// waits for the same drain (steps 2-4), or returns at once once a drain
@@ -385,6 +389,7 @@ impl EventBus {
 
         // An earlier drain already timed out (only a timeout sets this): don't wait the full timeout again.
         if self.inner.tracker.is_rejecting_new_tasks() {
+            self.release_handlers();
             return Err(EventBusError::ShutdownTimeout);
         }
         // Set by the first `close_dispatches` (none = unbounded): a later call after a cancelled one keeps the deadline
@@ -402,12 +407,26 @@ impl EventBus {
             timed_out |= self.inner.tracker.shutdown(Self::remaining_timeout(deadline)).await;
         }
 
+        self.release_handlers();
+
         // Sticky: a call that finds tasks aborted by an earlier or concurrent call's timeout reports it too.
         if timed_out || self.inner.tracker.is_rejecting_new_tasks() {
             Err(EventBusError::ShutdownTimeout)
         } else {
             Ok(())
         }
+    }
+
+    /// Drop every listener and middleware once the drain is over: a stopped bus never calls them again, and a
+    /// listener holding an `EventBus` clone would otherwise keep the bus (and whatever it captures) alive forever.
+    /// Work still running after a timeout keeps the snapshot it loaded, so this cannot pull a handler from under it.
+    fn release_handlers(&self) {
+        let mut registry = self.lock_registry();
+        let old_registry = registry.release_handlers();
+        let old_snapshot = self.inner.snapshot.swap(Arc::new(registry.snapshot()));
+        // Drop after unlocking: a handler's drop may re-lock (e.g. a `SubscriptionGuard` it owns).
+        drop(registry);
+        drop((old_registry, old_snapshot));
     }
 
     /// Return `true` until [`shutdown`](Self::shutdown) has been called.

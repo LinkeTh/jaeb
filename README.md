@@ -44,12 +44,12 @@ Use something else when:
 
 ```toml
 [dependencies]
-jaeb = "0.8.2"
+jaeb = "0.8.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 Optional features (`metrics`, `trace`, `testing`, `persistence`, `sqlx`, deprecated `macros`) are listed under
-[Feature Flags](#feature-flags), e.g. `jaeb = { version = "0.8.2", features = ["metrics"] }`.
+[Feature Flags](#feature-flags), e.g. `jaeb = { version = "0.8.3", features = ["metrics"] }`.
 
 Upgrading from 0.7? See the [migration guide](https://github.com/LinkeTh/jaeb/blob/main/MIGRATION.md).
 

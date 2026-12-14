@@ -78,6 +78,8 @@ pub(crate) struct MutableRegistry {
     wildcards: Vec<Arc<ListenerEntry>>,
     /// Wildcards alone, for event types without a slot.
     wildcards_cached: Option<Arc<TypeSlot>>,
+    /// Set by [`release_handlers`](Self::release_handlers): the subscriptions [`stats`](Self::stats) keeps reporting.
+    released: Option<crate::types::BusStats>,
 }
 
 impl MutableRegistry {
@@ -88,7 +90,17 @@ impl MutableRegistry {
             index: HashMap::new(),
             wildcards: Vec::new(),
             wildcards_cached: None,
+            released: None,
         }
+    }
+
+    /// Empty the registry, keeping only what [`stats`](Self::stats) reports. Returns the old registry so the
+    /// caller drops the handlers after unlocking (a handler's drop may re-lock, e.g. a `SubscriptionGuard`).
+    pub(crate) fn release_handlers(&mut self) -> MutableRegistry {
+        let released = self.stats(0, 0);
+        let old = std::mem::replace(self, Self::new());
+        self.released = Some(released);
+        old
     }
 
     fn ensure_slot(&mut self, event_type: TypeId, event_name: &'static str) -> &mut MutableTypeSlot {
@@ -190,6 +202,13 @@ impl MutableRegistry {
     }
 
     pub(crate) fn stats(&self, in_flight_async: usize, dispatches_in_flight: usize) -> crate::types::BusStats {
+        if let Some(released) = &self.released {
+            return crate::types::BusStats {
+                dispatches_in_flight,
+                in_flight_async,
+                ..released.clone()
+            };
+        }
         let mut subscriptions_by_event = BTreeMap::new();
         let mut typed_middlewares = BTreeMap::new();
 

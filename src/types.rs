@@ -506,7 +506,8 @@ pub struct BusStats {
     /// Per-event-type listener details, keyed by the event type name (sorted by name);
     /// each list is in dispatch order.
     ///
-    /// The keys are the event types that currently have at least one listener.
+    /// The keys are the event types that currently have at least one listener. After
+    /// [`shutdown`](crate::EventBus::shutdown) has dropped the listeners, the subscriptions the bus had then.
     ///
     /// Event type names (here, in [`AnyEvent::name`] and in metrics labels) are [`std::any::type_name`] values,
     /// so they follow the module that defines the type (e.g. `jaeb::DeadLetter`). Look entries up

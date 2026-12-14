@@ -161,6 +161,11 @@ Runtime model and invariants of `jaeb`. Do not break these; update this file whe
   Called from inside the same bus's own work (async listener, or middleware/sync listener of an accepted dispatch), it closes ingress and drains in a spawned task instead (no self-deadlock).
 - `shutdown_timeout` defaults to 30 s (`EventBusBuilder::DEFAULT_SHUTDOWN_TIMEOUT`); remaining worker tasks are aborted at
   the deadline. `shutdown_timeout_unbounded()` removes the deadline.
+- When the drain ends (done or timed out), `drain_after_close` empties the registry and publishes an empty snapshot
+  (`EventBus::release_handlers`): a stopped bus never calls its listeners/middleware again, and a user listener that
+  owns an `EventBus` clone would otherwise keep the bus and its captures (e.g. a DB pool) alive forever. `stats()` keeps
+  reporting the subscriptions from a copy frozen at that point (`MutableRegistry::released`). Work still running after a
+  timeout keeps the snapshot it loaded; the old registry and snapshot are dropped after unlocking (a handler's drop may re-lock).
 - `EventBus::stopping()` resolves once `close_dispatches` flips the closed bit (a `watch::Sender<bool>` on `Inner`), or
   when the bus is dropped (closed channel); it holds only a receiver, so it never keeps the bus alive. `shutdown_deadline()`
   is set once in the same place (first close, before the signal) to now + `shutdown_timeout`; `None` while running or unbounded.
