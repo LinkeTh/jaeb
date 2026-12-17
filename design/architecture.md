@@ -13,7 +13,7 @@ Runtime model and invariants of `jaeb`. Do not break these; update this file whe
   Not cancel-safe after the DB commit: a dropped future loses the unpublished events (WARN, see below); callers that
   can be cancelled spawn it.
 - New backends: a feature + `impl DbTransaction` in `jaeb-persistence` (orphan rule), a forwarding feature in `jaeb`
-  (and summer-jaeb).
+  (and in summer-jaeb, which lives in its own repository).
 - Its tests (`cargo test -p jaeb-persistence --features sqlx`, SQLite in-memory) use `jaeb` as a path-only
   dev-dependency (stripped on publish). Publish order: `jaeb-persistence` before `jaeb`.
 
@@ -35,10 +35,10 @@ Runtime model and invariants of `jaeb`. Do not break these; update this file whe
   Sync listeners run inline; async listeners are spawned when their turn comes. There is no per-type lock:
   concurrent publishers of the same event type do not serialize behind each other.
 - Conditional listeners: `EventHandler::condition` / `SyncEventHandler::condition` (default `true`; closures via the
-  `Conditional` wrapper; macros via `condition = path`) is evaluated in the listener's order slot, before spawn, the bus
+  `Conditional` wrapper) is evaluated in the listener's order slot, before spawn, the bus
   permit and the `max_concurrent` `try_acquire`. `false` skips: not an invocation (no retries, metrics, dead letter;
   only a `handler.skipped` trace event). A panicking condition fails the listener like a handler panic (it becomes
-  the first attempt's error). Dead-letter listeners honor it too; `#[event_listener]` accepts it on them, the deprecated `#[dead_letter_handler]` does not.
+  the first attempt's error). Dead-letter listeners honor it too (summer-jaeb's `#[event_listener]` accepts it on them).
 - A terminal sync failure (after retries, or a panic) stops the remaining listeners and `publish` returns
   `EventBusError::HandlerFailed` (Spring semantics). Later listeners (sync and async) do not run; async listeners spawned earlier keep running.
 - Async listeners are spawned as tracked Tokio tasks; `publish` may return before they finish.
@@ -131,7 +131,7 @@ Runtime model and invariants of `jaeb`. Do not break these; update this file whe
       with `when_full` (`WhenFull`, `#[non_exhaustive]`): `Wait` (default) waits via `acquire_permit` in the listener's order slot
       (`publish.permit_wait`, `publish_permit_timeout` -> `PermitTimeout`; deferred into the spawned task when nested in an async
       handler of the same bus, then the bus permit is deferred too); `Drop` `try_acquire`s and drops the event with `handler.dropped`
-      WARN + `eventbus.handler.dropped`, `publish` returns `Ok`, no dead letter. Macros: `when_full = "wait" | "drop"` (async only, needs `max_concurrent`)
+      WARN + `eventbus.handler.dropped`, `publish` returns `Ok`, no dead letter.
     - optional `name` (overrides the handler's `name()`).
       `name()` defaults to the handler type's short name (`None` for closures and fn pointers).
 - There is no bus-wide default policy: `subscribe` uses `SubscriptionPolicy::default()`; only `handler_timeout` is bus-wide.

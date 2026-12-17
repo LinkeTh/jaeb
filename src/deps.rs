@@ -1,6 +1,5 @@
 use std::any::{Any, TypeId, type_name};
 use std::collections::HashMap;
-use std::ops::Deref;
 
 use crate::error::EventBusError;
 
@@ -119,40 +118,6 @@ impl std::fmt::Debug for Deps {
     }
 }
 
-/// Newtype wrapper used in `#[handler]` / `#[dead_letter_handler]` function signatures to declare a
-/// handler dependency: `Dep(name): Dep<MyType>` resolves `MyType` from [`Deps`] at build time.
-///
-/// Deprecated with those macros (removed before 1.0): a handler struct holds its dependencies as fields,
-/// resolved from [`Deps`] in a [`HandlerDescriptor`](crate::HandlerDescriptor) if needed.
-#[deprecated(
-    since = "0.8.0",
-    note = "`Dep<T>` only serves the deprecated `#[handler]` / `#[dead_letter_handler]` macros: hold dependencies as handler struct fields (resolve them from `Deps` in a `HandlerDescriptor`)"
-)]
-#[doc(hidden)]
-pub struct Dep<T>(pub T);
-
-/// `Dep<T>` for the parameter types the deprecated macros generate; not deprecated itself, so those
-/// signatures add no warning beyond the macro's own.
-#[doc(hidden)]
-#[allow(deprecated)]
-pub type __MacroDep<T> = Dep<T>;
-
-#[allow(deprecated)]
-impl<T> Deref for Dep<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-
-#[allow(deprecated)]
-impl<T: std::fmt::Debug> std::fmt::Debug for Dep<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Dep").field(&self.0).finish()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,12 +166,5 @@ mod tests {
         let deps = Deps::new().insert(A(10)).insert(B("hello"));
         assert_eq!(deps.get::<A>().unwrap().0, 10);
         assert_eq!(deps.get::<B>().unwrap().0, "hello");
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn dep_deref() {
-        let d = Dep(99u32);
-        assert_eq!(*d, 99u32);
     }
 }

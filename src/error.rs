@@ -144,7 +144,7 @@ pub enum ConfigError {
     },
     /// A required dependency was not found in the [`Deps`](crate::Deps) container.
     ///
-    /// `Deps` matches exact types: inserting `Db` does not satisfy a `Dep<Arc<Db>>`.
+    /// `Deps` matches exact types: inserting `Db` does not satisfy `get_required::<Arc<Db>>()`.
     /// Returned by [`Deps::get_required`](crate::Deps::get_required), and so by
     /// [`EventBusBuilder::build`](crate::EventBusBuilder::build) when a registered handler
     /// cannot resolve one of its dependencies.

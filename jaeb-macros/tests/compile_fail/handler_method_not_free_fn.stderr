@@ -1,5 +1,0 @@
-error: #[handler] can only be applied to free functions, not methods
-  --> tests/compile_fail/handler_method_not_free_fn.rs:12:5
-   |
-12 |     async fn on_event(&self, event: &MyEvent) -> HandlerResult {
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

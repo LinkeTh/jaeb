@@ -7,8 +7,6 @@ Maintainer checklist. Releases are prepared on a `release/vX.Y.Z` branch; `main`
 
 - Bump only the crates changed since their last release (`git diff --stat vLAST..HEAD -- <crate>`), and raise the
   internal dependency requirements on them to the new versions.
-- Do not change or remove a `pub` item of `jaeb-macro-support` within a minor line: the published macro crates depend on
-  it as `"0.x"` and resolve against every newer 0.x.y. Add a new function instead.
 - `CHANGELOG.md`: rename `[Unreleased]` to `[X.Y.Z] - YYYY-MM-DD` and add an empty `[Unreleased]` above it.
 - `README.md`: update the version in the install lines.
 - Run the gate:
@@ -23,8 +21,7 @@ RUSTFLAGS="--cfg jaeb_loom" cargo test --release --lib loom_tests
 RUSTFLAGS="--cfg jaeb_loom" cargo test --release --lib --all-features loom_tests
 # the public API snapshots must have no unreviewed diff (nightly pinned in CLAUDE.md)
 cargo +nightly-2026-12-10 public-api -p jaeb --all-features -ss > public-api.txt
-cargo +nightly-2026-12-10 public-api -p summer-jaeb --all-features -ss > public-api-summer-jaeb.txt
-git diff --exit-code public-api.txt public-api-summer-jaeb.txt
+git diff --exit-code public-api.txt
 # packages and verifies the bumped crates together, resolving their new versions locally
 cargo package -p <crate> -p <crate> ...
 ```
@@ -33,11 +30,10 @@ cargo package -p <crate> -p <crate> ...
 
 Publish dependencies before the crates that depend on them, and skip any crate that is not bumped:
 
-1. `jaeb-macro-support`
-2. `jaeb-macros`, `summer-jaeb-macros`
-3. `jaeb-persistence` (before `jaeb`: `jaeb` depends on it, and its dev-dependency on `jaeb` is path-only)
-4. `jaeb`
-5. `summer-jaeb`
+1. `jaeb-persistence` (before `jaeb`: `jaeb` depends on it, and its dev-dependency on `jaeb` is path-only)
+2. `jaeb`
+
+summer-jaeb is released from its own repository; after a breaking jaeb release, release a summer-jaeb built for it.
 
 ```sh
 cargo login                  # once per machine

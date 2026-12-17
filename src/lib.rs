@@ -32,18 +32,11 @@ pub use bus::{EventBus, EventBusBuilder, EventStream, Lagged, NextEvent, Schedul
 #[cfg(feature = "testing")]
 pub use bus::{Recorder, WaitTimeout};
 pub use closures::{async_handler_fn, middleware_fn, sync_handler_fn};
-#[doc(hidden)]
-pub use deps::__MacroDep;
-#[allow(deprecated)]
-pub use deps::Dep;
 pub use deps::Deps;
 pub use error::{
     ConfigError, EventBusError, HandlerError, HandlerFailure, HandlerPanicked, HandlerResult, HandlerTimedOut, NonRetryable, non_retryable,
 };
 pub use handler::{AsyncMode, Conditional, DeadLetterDescriptor, EventHandler, HandlerDescriptor, IntoHandler, SyncEventHandler, SyncMode};
-// Deprecated: the macros carry `#[deprecated]` (each use site warns; their docs say so); removed before 1.0.
-#[cfg(feature = "macros")]
-pub use jaeb_macros::{dead_letter_handler, handler};
 pub use middleware::{IntoMiddleware, Middleware, MiddlewareDecision, PublishOutcome, SyncMiddleware};
 #[cfg(feature = "persistence")]
 pub use persistence::{CommitError, DbTransaction};

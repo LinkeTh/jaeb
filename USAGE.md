@@ -10,7 +10,6 @@ Registry operations (`subscribe*`, `add_middleware`, `unsubscribe`, `stats`, `bu
 - [Dispatch model](#dispatch-model)
 - [Delivery guarantees](#delivery-guarantees)
 - [Handlers and subscriptions](#handlers-and-subscriptions)
-- [Standalone macros (deprecated)](#standalone-macros-deprecated)
 - [Dependency injection](#dependency-injection)
 - [Ordering, retries and timeouts](#ordering-retries-and-timeouts)
 - [Conditional listeners](#conditional-listeners)
@@ -25,6 +24,7 @@ Registry operations (`subscribe*`, `add_middleware`, `unsubscribe`, `stats`, `bu
 - [Introspection](#introspection)
 - [Errors](#errors)
 - [Testing](#testing)
+- [Standalone macros (removed)](#standalone-macros-removed)
 - [summer-rs integration](#summer-rs-integration)
 - [Examples](#examples)
 
@@ -221,7 +221,7 @@ async fn main() -> Result<(), EventBusError> {
 }
 ```
 
-There are two ways to subscribe handlers (the `#[handler]` macros are [deprecated](#standalone-macros-deprecated)):
+There are two ways to subscribe handlers:
 
 1. **Direct runtime subscription**: `bus.subscribe`, `subscribe_with_policy`, `subscribe_dead_letters` (as above). For
    dynamic registration after startup and handler instances you construct yourself.
@@ -290,154 +290,6 @@ Closures and subscriptions:
 
 Examples: `examples/basic-pubsub`, `examples/subscription-lifecycle` (unsubscribe and guards),
 `examples/panic-safety`, `examples/axum-integration` (an axum app with struct handlers).
-
-## Standalone macros (deprecated)
-
-`#[handler]` and `#[dead_letter_handler]` (feature `macros`, crate `jaeb-macros`) are **deprecated since 0.8.0** and
-will be removed before 1.0; every use emits a deprecation warning. They only generated the plain code shown below.
-summer-rs users keep [`#[event_listener]`](#summer-rs-integration), which is not deprecated.
-
-### Migrating from the standalone macros
-
-| Macro feature | Plain code |
-|---|---|
-| `#[handler] async fn f(e: &E)` | a struct implementing `EventHandler<E>`, or an async closure (`async_handler_fn`) |
-| `#[handler] fn f(e: &E)` | a struct implementing `SyncEventHandler<E>`, or a sync closure (`sync_handler_fn`) |
-| `bus: &EventBus` parameter | the `bus` argument of `handle` |
-| `retries`, `retry_strategy`/`retry_base_ms`/`retry_max_ms`, `retry_if` | `.with_max_retries(n)`, `.with_retry_strategy(RetryStrategy::..)`, `.with_retry_if(f)` |
-| `dead_letter`, `timeout_ms`, `max_concurrent`, `when_full`, `order`, `name` | `.with_dead_letter(b)`, `.with_timeout(d)`, `.with_max_concurrent(n)`, `.with_when_full(WhenFull::..)`, `.with_order(n)`, `.with_name("..")` |
-| `condition = path` | override `EventHandler::condition` / `SyncEventHandler::condition`, or wrap a closure in `Conditional` |
-| `Dep<T>` parameters (`Dep` is deprecated too; importing it warns) | a handler struct holding the dependency; resolve it from `Deps` in a `HandlerDescriptor` registered with `EventBusBuilder::handler`, or construct it yourself and `subscribe` it |
-| `#[dead_letter_handler]` | a `SyncEventHandler<DeadLetter>` (or `EventHandler<DeadLetter>`) passed to `subscribe_dead_letters` |
-| generated `OnOrderHandler` struct | your handler struct (or descriptor) passed to `subscribe*` / `EventBusBuilder::handler` |
-
-Start the policy from `SubscriptionPolicy::default()` (the macros did). A handler, its policy and a condition, before
-and after:
-
-```rust,ignore
-#[handler(retries = 2, retry_strategy = "fixed", retry_base_ms = 50, order = -1, name = "payment", condition = is_large)]
-async fn process_payment(event: &Payment, bus: &EventBus) -> HandlerResult { .. }
-
-#[handler]
-fn audit(event: &Payment) -> HandlerResult { .. }
-
-#[dead_letter_handler]
-fn on_dead_letter(event: &DeadLetter) -> HandlerResult { .. }
-```
-
-```rust
-use std::time::Duration;
-
-use jaeb::{DeadLetter, EventBus, EventBusError, EventHandler, HandlerResult, RetryStrategy, SubscriptionPolicy, SyncEventHandler, sync_handler_fn};
-
-#[derive(Debug)]
-struct Payment {
-    amount: u64,
-}
-
-struct PaymentProcessed;
-
-struct ProcessPayment;
-
-impl EventHandler<Payment> for ProcessPayment {
-    async fn handle(&self, event: &Payment, bus: &EventBus) -> HandlerResult {
-        println!("processing {}", event.amount);
-        bus.publish(PaymentProcessed).await?;
-        Ok(())
-    }
-
-    // `condition = is_large`
-    fn condition(&self, event: &Payment) -> bool {
-        event.amount >= 100
-    }
-}
-
-struct OnDeadLetter;
-
-impl SyncEventHandler<DeadLetter> for OnDeadLetter {
-    fn handle(&self, dl: &DeadLetter, _bus: &EventBus) -> HandlerResult {
-        eprintln!("dead letter: {} after {} attempt(s): {}", dl.event.name(), dl.attempts, dl.error);
-        Ok(())
-    }
-}
-
-#[tokio::main]
-async fn main() -> Result<(), EventBusError> {
-    let bus = EventBus::builder().build()?;
-
-    let policy = SubscriptionPolicy::default()
-        .with_max_retries(2)
-        .with_retry_strategy(RetryStrategy::Fixed(Duration::from_millis(50)))
-        .with_order(-1)
-        .with_name("payment");
-    bus.subscribe_with_policy(ProcessPayment, policy)?;
-
-    // A sync function handler becomes a closure (or a `SyncEventHandler` struct).
-    bus.subscribe(sync_handler_fn::<Payment, _>(|event, _bus| {
-        println!("audit {}", event.amount);
-        Ok(())
-    }))?;
-
-    bus.subscribe_dead_letters(OnDeadLetter)?;
-
-    bus.publish(Payment { amount: 250 }).await?;
-    bus.shutdown().await
-}
-```
-
-`Dep<T>` injection becomes a struct field. Resolve it from `Deps` in a `HandlerDescriptor` to keep registering on the
-builder (or construct the handler with its dependency and `subscribe` it directly):
-
-```rust,ignore
-#[handler(retries = 1)]
-async fn notify(event: &OrderPlaced, Dep(mailer): Dep<Arc<Mailer>>) -> HandlerResult { .. }
-
-EventBus::builder().handler(NotifyHandler).deps(Deps::new().insert(mailer)).build()?;
-```
-
-```rust
-use std::sync::Arc;
-
-use jaeb::{Deps, EventBus, EventBusError, EventHandler, HandlerDescriptor, HandlerResult, Subscription, SubscriptionPolicy};
-
-struct OrderPlaced {
-    id: u64,
-}
-
-struct Mailer;
-
-struct Notify {
-    mailer: Arc<Mailer>,
-}
-
-impl EventHandler<OrderPlaced> for Notify {
-    async fn handle(&self, event: &OrderPlaced, _bus: &EventBus) -> HandlerResult {
-        let _mailer = &self.mailer;
-        println!("notify order {}", event.id);
-        Ok(())
-    }
-}
-
-/// Replaces the generated `NotifyHandler` descriptor.
-struct NotifyDescriptor;
-
-impl HandlerDescriptor for NotifyDescriptor {
-    fn register(&self, bus: &EventBus, deps: &Deps) -> Result<Subscription, EventBusError> {
-        let mailer = deps.get_required::<Arc<Mailer>>()?.clone();
-        bus.subscribe_with_policy(Notify { mailer }, SubscriptionPolicy::default().with_max_retries(1))
-    }
-}
-
-#[tokio::main]
-async fn main() -> Result<(), EventBusError> {
-    let bus = EventBus::builder().handler(NotifyDescriptor).deps(Deps::new().insert(Arc::new(Mailer))).build()?;
-    bus.publish(OrderPlaced { id: 7 }).await?;
-    bus.shutdown().await
-}
-```
-
-A dead-letter descriptor (`DeadLetterDescriptor`, registered with `EventBusBuilder::dead_letter`) works the same way
-with `bus.subscribe_dead_letters(..)`.
 
 ## Dependency injection
 
@@ -518,8 +370,8 @@ With `#[event_listener]`: `condition = path::to_fn`.
 - a panicking condition counts as that listener's handler panicking: a sync listener fails `publish` with
   `HandlerFailed` (`HandlerPanicked`) and later listeners do not run; an async listener fails terminally (never
   retried) and emits a dead letter if enabled
-- dead-letter listeners honor `condition()` too (e.g. to filter on `dl.event.name()`); `DeadLetter` `#[event_listener]`s
-  accept the `condition` and `order` attributes (the deprecated `#[dead_letter_handler]` does not)
+- dead-letter listeners honor `condition()` too (e.g. to filter on `dl.event.name()`); summer-jaeb's `DeadLetter`
+  `#[event_listener]`s accept the `condition` and `order` attributes
 - keep conditions cheap and non-blocking: they run inline in `publish`
 
 ## Concurrency limits
@@ -1019,23 +871,25 @@ let shipped: Arc<OrderShipped> = tokio::time::timeout(Duration::from_secs(5), sh
 
 Example: `examples/testing-recorder` (`cargo test -p testing-recorder`).
 
+## Standalone macros (removed)
+
+`#[handler]` and `#[dead_letter_handler]` (feature `macros`, deprecated in 0.8.0) were removed in 0.9.
+
+### Migrating from the standalone macros
+
+The attribute-by-attribute table and before/after code are in the
+[migration guide](MIGRATION.md#migrating-from-the-standalone-macros).
+
 ## summer-rs integration
 
-[`summer-jaeb`](summer-jaeb) registers the bus as a summer-rs plugin and auto-registers every `#[event_listener]`
-function via `inventory`. `#[event_listener]` accepts policy attributes mirroring `SubscriptionPolicy` (`retries`,
-`retry_strategy`, `retry_base_ms`, `retry_max_ms`, `retry_if`, `condition`, `dead_letter`, `timeout_ms`, `max_concurrent`,
-`when_full`, `order`, `name`); injected
-components use `Component(name): Component<Type>` parameters. With `#[event_listener]`, equal `order` values have no
-defined relative order (as in Spring), because registration follows `inventory` link order; give distinct values when
-order matters. The plugin reads its `[jaeb]` config section and calls `EventBus::shutdown()` from a summer shutdown
-hook (honouring `shutdown_timeout_ms`). An invalid `[jaeb]` section (wrong types, unknown keys) panics at startup.
-
-See the [summer-jaeb README](summer-jaeb/README.md) and `examples/summer-jaeb-demo`.
+The [summer-rs](https://github.com/summer-rs/summer-rs) plugin (`summer-jaeb`, with `#[event_listener]`) lives in its
+own repository since jaeb 0.9: [summer-jaeb](https://github.com/LinkeTh/summer-jaeb). Without it, put an `EventBus`
+into the app as a component and subscribe handlers on it like anywhere else.
 
 ## Examples
 
 Run one with `cargo run -p <name>` (each exits on its own), except the testing example (`cargo test -p testing-recorder`)
-and the long-running apps (axum, summer, observability, visualizer).
+and the long-running apps (axum, observability, visualizer).
 
 | Example | Shows |
 |---|---|
@@ -1053,6 +907,5 @@ and the long-running apps (axum, summer, observability, visualizer).
 | `wildcard-listeners` | `subscribe_all`, `AnyEvent`, `publish_arc` |
 | `testing-recorder` | `record()` in `#[tokio::test]`s (feature `testing`) |
 | `axum-integration` | an axum REST app publishing domain events |
-| `summer-jaeb-demo` | summer-rs plugin + `#[event_listener]` |
 | `observability-stack` | Grafana + Prometheus + Loki + Tempo |
 | `jaeb-visualizer` | TUI visualizer for bus activity |

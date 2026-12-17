@@ -1,5 +1,0 @@
-error: #[event_listener] can only be applied to free functions, not methods
-  --> tests/compile_fail/method_not_free_fn.rs:13:5
-   |
-13 |     async fn on_event(self, event: &MyEvent) -> HandlerResult {
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

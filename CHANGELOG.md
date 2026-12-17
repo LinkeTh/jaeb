@@ -7,10 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
+## [0.9.0] - 2026-12-17
 
-- summer-jaeb 0.8.2: pins `serde-toml-merge` to `=0.3.11`. Its 0.3.12 release moved to `toml` 1, so a fresh
-  `cargo add summer-jaeb` pulled it in and `summer` 0.7.2 failed to compile (E0308, mismatched `toml::map::Map`).
+Breaking: see the [0.8 to 0.9 migration guide](MIGRATION.md#migrating-from-jaeb-08-to-09).
+
+### Removed
+
+- The deprecated standalone macros `#[handler]` and `#[dead_letter_handler]`: the `macros` feature, the `jaeb-macros`
+  crate and `jaeb::Dep<T>` are gone. Use handler structs or closures with `SubscriptionPolicy`
+  ([migration](MIGRATION.md#migrating-from-the-standalone-macros)).
+- `summer-jaeb`, `summer-jaeb-macros` and `jaeb-macro-support` moved to their own repository,
+  [summer-jaeb](https://github.com/LinkeTh/summer-jaeb), and are released from there. jaeb no longer depends on, or is
+  released together with, any summer-rs crate.
+
+### Changed
+
+- jaeb no longer enables tokio's `rt-multi-thread` feature; it never used the multi-thread scheduler itself. Apps that
+  run `#[tokio::main]` or `Runtime::new()` must enable `rt-multi-thread` in their own tokio dependency; current-thread
+  apps no longer compile the multi-thread scheduler.
+- The `HandlerDescriptor` / `DeadLetterDescriptor` "not implemented" diagnostics no longer mention the removed macros.
+
+Earlier summer-jaeb releases stay listed below; later ones are in the summer-jaeb repository. summer-jaeb 0.8.2 pinned
+`serde-toml-merge` to `=0.3.11` (its 0.3.12 moved to `toml` 1 and broke `summer` 0.7.2 on fresh resolution).
 
 ## [0.8.3] - 2026-12-14
 
@@ -236,7 +254,7 @@ Upgrading from 0.7: see [MIGRATION.md](MIGRATION.md).
   `EventHandler` / `SyncEventHandler` (or use a closure) and subscribe it with `subscribe_with_policy` and a
   `SubscriptionPolicy`, holding dependencies as struct fields (or resolving them from `Deps` in a `HandlerDescriptor`
   registered with `EventBusBuilder::handler`); dead-letter handlers go to `subscribe_dead_letters`. See
-  [Migrating from the standalone macros](USAGE.md#migrating-from-the-standalone-macros). summer-jaeb's
+  [Migrating from the standalone macros](MIGRATION.md#migrating-from-the-standalone-macros). summer-jaeb's
   `#[event_listener]` is not affected.
 - `jaeb::Dep<T>` (only meaningful as a `#[handler]` / `#[dead_letter_handler]` parameter) is deprecated with them and
   hidden from the docs. Using the macros with `Dep` parameters warns once for the macro and once for importing `Dep`;

@@ -34,22 +34,19 @@ Project knowledge lives in oosoom under `projects/jaeb/` (start at `projects/jae
 ## Workspace Overview
 
 - Root crate: `jaeb` (library, integration tests)
-- Plugin crate: `summer-jaeb` (summer-rs integration)
-- Proc-macro crate: `jaeb-macros` (`#[handler]`, `#[dead_letter_handler]`; deprecated, removed before 1.0)
-- Proc-macro crate: `summer-jaeb-macros` (`#[event_listener]`)
 - Persistence crate: `jaeb-persistence` (DB-only `DbTransaction` trait + per-DB impls behind features, e.g. `sqlx`;
   see `design/architecture.md` "Persistence")
-- Support crate: `jaeb-macro-support` (shared policy attribute parsing/validation/codegen used by `jaeb-macros` and
-  `summer-jaeb-macros`)
 - Examples: `examples/*` (workspace members, indexed in `USAGE.md` "Examples"); each small one runs to completion
   with `cargo run -p <name>` (`testing-recorder`: `cargo test -p testing-recorder`).
+- Not here: the summer-rs plugin (`summer-jaeb`, `summer-jaeb-macros`, `jaeb-macro-support`) lives in its own
+  repository (`../summer-jaeb` locally, github.com/LinkeTh/summer-jaeb) since 0.9; jaeb has no proc-macro crates.
 
 Key paths:
 
 - `src/lib.rs` - public re-exports and module surface
 - `src/bus.rs` - `EventBus` API and builder
 - `src/bus/builder.rs` - `EventBusBuilder` with DI, sync `build()`
-- `src/deps.rs` (private module; `Deps`, deprecated hidden `Dep<T>` and `__MacroDep` re-exported at the root) - dependency container for handler DI
+- `src/deps.rs` (private module; `Deps` re-exported at the root) - dependency container for handler DI
 - `src/registry.rs` - snapshot registry, dispatch lanes, async task tracking, failure notifications
 - `src/handler.rs` - async/sync handler traits + type erasure (`IntoHandler`), `HandlerDescriptor`, `DeadLetterDescriptor`
 - `src/types.rs` - `Event`, `SubscriptionPolicy`, `RetryStrategy`, `DeadLetter`, internal `BusConfig`
@@ -59,10 +56,6 @@ Key paths:
 - `tests/*.rs` - API-level behavior contracts
 - `README.md` - overview + quick start (doctested via `src/lib.rs`); `USAGE.md` - the feature guide, doctested with
   `--all-features` (`UsageGuideDoctests` in `src/lib.rs`)
-- `jaeb-macros/src/lib.rs` - `#[handler]` and `#[dead_letter_handler]` proc macros
-- `jaeb-macros/src/codegen.rs` - code generation for handler structs and descriptor impls
-- `summer-jaeb/src/lib.rs` - plugin registration pipeline
-- `summer-jaeb-macros/src/lib.rs` - macro expansion and compile-time validation
 
 ## Build, Test, and Validation Commands
 
@@ -75,10 +68,9 @@ Run from repository root unless noted.
 - Full workspace tests: `cargo test --workspace`
 - Docs: `cargo doc --no-deps --all-features`
 - Concurrency models: `RUSTFLAGS="--cfg jaeb_loom" cargo test --release --lib loom_tests` (and with `--all-features`; loom, `src/**/loom_tests.rs`).
-- Public API snapshots (CI job `public-api` diffs them; needs `cargo install --locked cargo-public-api@0.53.0` and
+- Public API snapshot (CI job `public-api` diffs it; needs `cargo install --locked cargo-public-api@0.53.0` and
   `rustup toolchain install nightly-2026-12-10 --profile minimal`, the pinned nightly in `.github/workflows/ci.yml`):
-  `cargo +nightly-2026-12-10 public-api -p jaeb --all-features -ss > public-api.txt` and
-  `cargo +nightly-2026-12-10 public-api -p summer-jaeb --all-features -ss > public-api-summer-jaeb.txt`.
+  `cargo +nightly-2026-12-10 public-api -p jaeb --all-features -ss > public-api.txt`.
   Regenerate after any public API change and review the diff: every added line is new public surface.
 
 Notes:
@@ -90,8 +82,6 @@ Notes:
 
 - `design/architecture.md` - runtime model and invariants (do not break): bus model, dispatch, middleware, observers,
   transactional events and persistence, failure handling and dead letters, shutdown.
-- `design/macros-and-plugin.md` - `summer-jaeb` plugin contracts and the `#[handler]` / `#[dead_letter_handler]` /
-  `#[event_listener]` macro contracts.
 
 Keep these in sync when a change alters semantics.
 
@@ -126,13 +116,6 @@ Keep these in sync when a change alters semantics.
 - Preserve re-exports in `src/lib.rs` unless intentionally changing API surface.
 - Add or adjust integration tests for any behavior change.
 
-### If editing macro/plugin crates
-
-- Run workspace tests (`cargo test --workspace`).
-- Validate compile-time diagnostics remain clear and specific.
-- For `jaeb-macros`: verify generated `HandlerDescriptor`/`DeadLetterDescriptor` impls compile correctly with the builder.
-- Ensure state injection and inventory registration still work in `summer-jaeb-demo`.
-
 ## Known Nuances
 
 - `cargo test` at workspace root primarily exercises the root package; use `--workspace` (or `-p`) when touching sub-crates.
@@ -149,6 +132,7 @@ Keep these in sync when a change alters semantics.
 - `CHANGELOG.md` updated when introducing user-visible behavior changes.
 - CHANGELOG `[Unreleased]` + MIGRATION.md updated for breaking changes.
 - `cargo doc --workspace --no-deps --all-features`
-- Public API snapshots (`public-api.txt`, `public-api-summer-jaeb.txt`) regenerated and their diff reviewed when the API changed.
-- Version bumps: ask which level. Then bump every crate changed since its last release (check `summer-jaeb-macros` and
-  `jaeb-macro-support` too), along with the internal dependency requirements on it.
+- Public API snapshot (`public-api.txt`) regenerated and its diff reviewed when the API changed.
+- Version bumps: ask which level. Then bump every crate changed since its last release (check `jaeb-persistence` too),
+  along with the internal dependency requirements on it. A breaking jaeb release needs a matching summer-jaeb release
+  in its own repository.

@@ -1,3 +1,187 @@
+# Migrating from jaeb 0.8 to 0.9
+
+0.9 removes what 0.8 deprecated and moves the summer-rs plugin out of this repository. The full list is in the
+[CHANGELOG](CHANGELOG.md). Code that built on 0.8 without deprecation warnings needs at most the
+tokio change below.
+
+## At a glance
+
+- [ ] `#[handler]`, `#[dead_letter_handler]`, the `macros` feature and `jaeb::Dep<T>` are removed: use handler structs
+      or closures and `SubscriptionPolicy` ([details](#standalone-macros-removed)).
+- [ ] summer-jaeb (`SummerJaeb`, `#[event_listener]`) moved to its own repository ([details](#summer-jaeb-moved)).
+- [ ] jaeb no longer enables tokio's `rt-multi-thread` feature: enable it yourself if you use the multi-thread runtime
+      ([details](#tokio-rt-multi-thread-is-no-longer-enabled)).
+
+## Standalone macros removed
+
+`#[handler]` and `#[dead_letter_handler]` (crate `jaeb-macros`, feature `macros`) were deprecated in 0.8.0 and are gone,
+together with `jaeb::Dep<T>`. Remove `"macros"` from jaeb's features. The macros only generated the plain code shown
+below.
+
+### Migrating from the standalone macros
+
+| Macro feature | Plain code |
+|---|---|
+| `#[handler] async fn f(e: &E)` | a struct implementing `EventHandler<E>`, or an async closure (`async_handler_fn`) |
+| `#[handler] fn f(e: &E)` | a struct implementing `SyncEventHandler<E>`, or a sync closure (`sync_handler_fn`) |
+| `bus: &EventBus` parameter | the `bus` argument of `handle` |
+| `retries`, `retry_strategy`/`retry_base_ms`/`retry_max_ms`, `retry_if` | `.with_max_retries(n)`, `.with_retry_strategy(RetryStrategy::..)`, `.with_retry_if(f)` |
+| `dead_letter`, `timeout_ms`, `max_concurrent`, `when_full`, `order`, `name` | `.with_dead_letter(b)`, `.with_timeout(d)`, `.with_max_concurrent(n)`, `.with_when_full(WhenFull::..)`, `.with_order(n)`, `.with_name("..")` |
+| `condition = path` | override `EventHandler::condition` / `SyncEventHandler::condition`, or wrap a closure in `Conditional` |
+| `Dep<T>` parameters | a handler struct holding the dependency; resolve it from `Deps` in a `HandlerDescriptor` registered with `EventBusBuilder::handler`, or construct it yourself and `subscribe` it |
+| `#[dead_letter_handler]` | a `SyncEventHandler<DeadLetter>` (or `EventHandler<DeadLetter>`) passed to `subscribe_dead_letters` |
+| generated `OnOrderHandler` struct | your handler struct (or descriptor) passed to `subscribe*` / `EventBusBuilder::handler` |
+
+Start the policy from `SubscriptionPolicy::default()` (the macros did). A handler, its policy and a condition, before
+and after:
+
+```rust,ignore
+#[handler(retries = 2, retry_strategy = "fixed", retry_base_ms = 50, order = -1, name = "payment", condition = is_large)]
+async fn process_payment(event: &Payment, bus: &EventBus) -> HandlerResult { .. }
+
+#[handler]
+fn audit(event: &Payment) -> HandlerResult { .. }
+
+#[dead_letter_handler]
+fn on_dead_letter(event: &DeadLetter) -> HandlerResult { .. }
+```
+
+```rust
+use std::time::Duration;
+
+use jaeb::{DeadLetter, EventBus, EventBusError, EventHandler, HandlerResult, RetryStrategy, SubscriptionPolicy, SyncEventHandler, sync_handler_fn};
+
+#[derive(Debug)]
+struct Payment {
+    amount: u64,
+}
+
+struct PaymentProcessed;
+
+struct ProcessPayment;
+
+impl EventHandler<Payment> for ProcessPayment {
+    async fn handle(&self, event: &Payment, bus: &EventBus) -> HandlerResult {
+        println!("processing {}", event.amount);
+        bus.publish(PaymentProcessed).await?;
+        Ok(())
+    }
+
+    // `condition = is_large`
+    fn condition(&self, event: &Payment) -> bool {
+        event.amount >= 100
+    }
+}
+
+struct OnDeadLetter;
+
+impl SyncEventHandler<DeadLetter> for OnDeadLetter {
+    fn handle(&self, dl: &DeadLetter, _bus: &EventBus) -> HandlerResult {
+        eprintln!("dead letter: {} after {} attempt(s): {}", dl.event.name(), dl.attempts, dl.error);
+        Ok(())
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), EventBusError> {
+    let bus = EventBus::builder().build()?;
+
+    let policy = SubscriptionPolicy::default()
+        .with_max_retries(2)
+        .with_retry_strategy(RetryStrategy::Fixed(Duration::from_millis(50)))
+        .with_order(-1)
+        .with_name("payment");
+    bus.subscribe_with_policy(ProcessPayment, policy)?;
+
+    // A sync function handler becomes a closure (or a `SyncEventHandler` struct).
+    bus.subscribe(sync_handler_fn::<Payment, _>(|event, _bus| {
+        println!("audit {}", event.amount);
+        Ok(())
+    }))?;
+
+    bus.subscribe_dead_letters(OnDeadLetter)?;
+
+    bus.publish(Payment { amount: 250 }).await?;
+    bus.shutdown().await
+}
+```
+
+`Dep<T>` injection becomes a struct field. Resolve it from `Deps` in a `HandlerDescriptor` to keep registering on the
+builder (or construct the handler with its dependency and `subscribe` it directly):
+
+```rust,ignore
+#[handler(retries = 1)]
+async fn notify(event: &OrderPlaced, Dep(mailer): Dep<Arc<Mailer>>) -> HandlerResult { .. }
+
+EventBus::builder().handler(NotifyHandler).deps(Deps::new().insert(mailer)).build()?;
+```
+
+```rust
+use std::sync::Arc;
+
+use jaeb::{Deps, EventBus, EventBusError, EventHandler, HandlerDescriptor, HandlerResult, Subscription, SubscriptionPolicy};
+
+struct OrderPlaced {
+    id: u64,
+}
+
+struct Mailer;
+
+struct Notify {
+    mailer: Arc<Mailer>,
+}
+
+impl EventHandler<OrderPlaced> for Notify {
+    async fn handle(&self, event: &OrderPlaced, _bus: &EventBus) -> HandlerResult {
+        let _mailer = &self.mailer;
+        println!("notify order {}", event.id);
+        Ok(())
+    }
+}
+
+/// Replaces the generated `NotifyHandler` descriptor.
+struct NotifyDescriptor;
+
+impl HandlerDescriptor for NotifyDescriptor {
+    fn register(&self, bus: &EventBus, deps: &Deps) -> Result<Subscription, EventBusError> {
+        let mailer = deps.get_required::<Arc<Mailer>>()?.clone();
+        bus.subscribe_with_policy(Notify { mailer }, SubscriptionPolicy::default().with_max_retries(1))
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), EventBusError> {
+    let bus = EventBus::builder().handler(NotifyDescriptor).deps(Deps::new().insert(Arc::new(Mailer))).build()?;
+    bus.publish(OrderPlaced { id: 7 }).await?;
+    bus.shutdown().await
+}
+```
+
+A dead-letter descriptor (`DeadLetterDescriptor`, registered with `EventBusBuilder::dead_letter`) works the same way
+with `bus.subscribe_dead_letters(..)`.
+
+## summer-jaeb moved
+
+`summer-jaeb` and `summer-jaeb-macros` (`SummerJaeb`, `#[event_listener]`) now live in
+[their own repository](https://github.com/LinkeTh/summer-jaeb) and follow their own releases; the crate names are
+unchanged. Depend on a summer-jaeb release built for jaeb 0.9, and keep `jaeb` and `summer-jaeb` on matching versions so
+the `EventBus` component is the same type. Upgrade both together: summer-jaeb 0.8 next to jaeb 0.9 pulls in two jaeb
+versions, `#[event_listener]` then fails to compile and `Component<EventBus>` lookups miss (`cargo tree -d -i jaeb` must
+show a single jaeb).
+
+## tokio `rt-multi-thread` is no longer enabled
+
+jaeb runs on any tokio runtime and no longer turns on tokio's `rt-multi-thread` feature for you. An app that got it only
+through jaeb now fails to build `#[tokio::main]` (the multi-thread flavor is its default) or `Runtime::new()`. Enable it
+in your own tokio dependency:
+
+```toml
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+A current-thread app (`#[tokio::main(flavor = "current_thread")]`) needs nothing and no longer compiles the
+multi-thread scheduler.
+
 # Migrating from jaeb 0.7 to 0.8
 
 This guide covers every breaking change between `jaeb` / `summer-jaeb` 0.7 and 0.8, plus the behavior changes that
@@ -255,7 +439,7 @@ async fn main() -> Result<(), EventBusError> {
 
 `#[handler]`, `#[dead_letter_handler]` (feature `macros`) and `jaeb::Dep<T>` are deprecated and will be removed before
 1.0; they still work but warn at every use site. Replace them with handler structs or closures and
-`subscribe_with_policy`; see [Migrating from the standalone macros](USAGE.md#migrating-from-the-standalone-macros) for
+`subscribe_with_policy`; see [Migrating from the standalone macros](#migrating-from-the-standalone-macros) for
 an attribute-by-attribute table and a full before/after. summer-jaeb's `#[event_listener]` is not deprecated.
 
 Also new in 0.8 for macro users: `retry_strategy` / `retry_base_ms` / `retry_max_ms` / `retry_if` with `retries = 0` is

@@ -1,5 +1,4 @@
-//! Conditional listeners (`EventHandler::condition` / `SyncEventHandler::condition`, `Conditional`,
-//! `#[handler(condition = ..)]`): a `false` condition skips the event for that listener only.
+//! Conditional listeners (`EventHandler::condition` / `SyncEventHandler::condition`, `Conditional`): a `false` condition skips the event for that listener only.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -290,45 +289,6 @@ async fn dead_letter_listener_condition_is_honored() {
         1,
         "only the Order dead letter passes the condition"
     );
-}
-
-#[cfg(feature = "macros")]
-mod macros {
-    #![allow(deprecated)] // `#[handler]` is deprecated; still tested until removed.
-
-    use super::*;
-    use jaeb::{Dep, handler};
-
-    #[derive(Clone)]
-    struct Calls(Arc<AtomicUsize>);
-
-    #[handler(condition = is_big)]
-    fn sync_big(_: &Order, Dep(calls): Dep<Calls>) -> HandlerResult {
-        calls.0.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    #[handler(condition = super::is_big, order = 1)]
-    async fn async_big(_: &Order, Dep(calls): Dep<Calls>) -> HandlerResult {
-        calls.0.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn handler_macro_condition() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let bus = EventBus::builder()
-            .deps(jaeb::Deps::new().insert(Calls(Arc::clone(&calls))))
-            .handler(SyncBigHandler)
-            .handler(AsyncBigHandler)
-            .build()
-            .expect("build bus");
-
-        bus.publish(Order { amount: 1 }).await.expect("publish small");
-        bus.publish(Order { amount: 100 }).await.expect("publish big");
-        bus.wait_idle().await;
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "each handler ran once, for the big order");
-    }
 }
 
 fn panics_on_small(order: &Order) -> bool {

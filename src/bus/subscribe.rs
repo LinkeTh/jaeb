@@ -164,7 +164,7 @@ impl EventBus {
         let id = self.next_listener_id();
         listener.id = id;
         listener.wildcard = wildcard;
-        // An empty name means "no name", as in the macros (`name = ""`).
+        // An empty name means "no name" (`with_name("")`).
         listener.name = subscription_policy.name.or(listener.name).filter(|n| !n.is_empty());
         let name = listener.name;
         #[cfg(feature = "metrics")]

@@ -19,7 +19,6 @@
 - 📊 **Optional Metrics** (Prometheus-compatible via `metrics` crate)
 - 🔍 **Built-in Tracing**: failures always logged via `tracing`; span propagation with the `trace` feature
 - 🛑 **Graceful Shutdown** with async drain + timeout
-- 🏗️ **summer-rs Integration** for plugin-based auto-registration
 
 ## When to use JAEB
 
@@ -44,14 +43,16 @@ Use something else when:
 
 ```toml
 [dependencies]
-jaeb = "0.8.3"
+jaeb = "0.9.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Optional features (`metrics`, `trace`, `testing`, `persistence`, `sqlx`, deprecated `macros`) are listed under
-[Feature Flags](#feature-flags), e.g. `jaeb = { version = "0.8.3", features = ["metrics"] }`.
+jaeb needs only tokio's current-thread runtime (`rt`); `rt-multi-thread` above is for the default `#[tokio::main]`.
 
-Upgrading from 0.7? See the [migration guide](https://github.com/LinkeTh/jaeb/blob/main/MIGRATION.md).
+Optional features (`metrics`, `trace`, `testing`, `persistence`, `sqlx`) are listed under
+[Feature Flags](#feature-flags), e.g. `jaeb = { version = "0.9.0", features = ["metrics"] }`.
+
+Upgrading from 0.8 or 0.7? See the [migration guide](https://github.com/LinkeTh/jaeb/blob/main/MIGRATION.md).
 
 ## ⚡ Quick Start
 
@@ -94,7 +95,6 @@ runnable example under [`examples/`](https://github.com/LinkeTh/jaeb/tree/main/e
 
 - [Dispatch model](https://github.com/LinkeTh/jaeb/blob/main/USAGE.md#dispatch-model): one `order` for sync and async listeners, `publish_and_wait`, `publish_detached`, Spring semantics
 - [Handlers and subscriptions](https://github.com/LinkeTh/jaeb/blob/main/USAGE.md#handlers-and-subscriptions): handler traits, closures, unsubscribe and guards
-- [Standalone macros (deprecated)](https://github.com/LinkeTh/jaeb/blob/main/USAGE.md#standalone-macros-deprecated): `#[handler]` / `#[dead_letter_handler]` are deprecated; [migration](https://github.com/LinkeTh/jaeb/blob/main/USAGE.md#migrating-from-the-standalone-macros)
 - [Dependency injection](https://github.com/LinkeTh/jaeb/blob/main/USAGE.md#dependency-injection): handler structs holding their dependencies, `Deps` resolved at `build()`
 - [Ordering, retries and timeouts](https://github.com/LinkeTh/jaeb/blob/main/USAGE.md#ordering-retries-and-timeouts): `SubscriptionPolicy`, retry strategies, `non_retryable`, `retry_if`
 - [Conditional listeners](https://github.com/LinkeTh/jaeb/blob/main/USAGE.md#conditional-listeners): skip events per listener, like `@EventListener(condition = ..)`
@@ -135,7 +135,6 @@ cargo bench -- --warm-up-time 1 --measurement-time 2   # quick run
 
 | Flag         | Default | Description                                                 |
 |--------------|---------|-------------------------------------------------------------|
-| `macros`     | off     | **Deprecated** (removed before 1.0): re-exports `#[handler]` and `#[dead_letter_handler]`; see [migration](https://github.com/LinkeTh/jaeb/blob/main/USAGE.md#migrating-from-the-standalone-macros) |
 | `metrics`    | off     | Enables Prometheus-compatible instrumentation via `metrics` |
 | `persistence` | off    | `TransactionalEvents::commit_with(tx)` and the `DbTransaction` trait (via `jaeb-persistence`) |
 | `sqlx`       | off     | `persistence` plus `DbTransaction` for `sqlx::Transaction` (sqlx 0.9) |
@@ -181,11 +180,8 @@ adds no new series); name listeners to tell them apart in metrics.
 
 ## summer-rs Integration
 
-Use [`summer-jaeb`](https://github.com/LinkeTh/jaeb/tree/main/summer-jaeb) and
-[`summer-jaeb-macros`](https://github.com/LinkeTh/jaeb/tree/main/summer-jaeb-macros) for plugin-based
-auto-registration via `#[event_listener]` (policy attributes mirror `SubscriptionPolicy`). See
-[summer-rs integration](https://github.com/LinkeTh/jaeb/blob/main/USAGE.md#summer-rs-integration) and
-`examples/summer-jaeb-demo`.
+The [summer-rs](https://github.com/summer-rs/summer-rs) plugin, with auto-registration via `#[event_listener]`, lives in
+its own repository: [summer-jaeb](https://github.com/LinkeTh/summer-jaeb).
 
 ## Notes
 

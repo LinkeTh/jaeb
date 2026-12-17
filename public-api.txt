@@ -1,7 +1,5 @@
 pub mod jaeb
 pub use jaeb::DbTransaction
-pub use jaeb::dead_letter_handler
-pub use jaeb::handler
 #[non_exhaustive] pub enum jaeb::CommitError<DbErr>
 pub jaeb::CommitError::Database(DbErr)
 pub jaeb::CommitError::Events(jaeb::EventBusError)

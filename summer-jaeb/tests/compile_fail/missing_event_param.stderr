@@ -1,5 +1,0 @@
-error: #[event_listener] function must have at least one parameter (the event)
- --> tests/compile_fail/missing_event_param.rs:7:1
-  |
-7 | async fn on_event() -> HandlerResult {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

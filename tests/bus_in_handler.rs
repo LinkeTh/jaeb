@@ -97,50 +97,6 @@ async fn async_closure_handler_can_publish_to_bus() {
     assert_eq!(pong_count.load(Ordering::SeqCst), 1, "pong closure handler should have fired once");
 }
 
-#[cfg(feature = "macros")]
-mod macro_tests {
-    #![allow(deprecated)] // `#[handler]` is deprecated; still tested until removed.
-
-    use super::*;
-    use jaeb::handler;
-
-    #[handler]
-    async fn on_ping(_event: &Ping, bus: &EventBus) -> HandlerResult {
-        bus.publish(Pong).await.map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn macro_handler_can_use_bus() {
-        let bus = EventBus::builder().handler(OnPingHandler).build().expect("valid config");
-
-        let pong_count = Arc::new(AtomicUsize::new(0));
-        let notified = Arc::new(tokio::sync::Notify::new());
-
-        let _ = bus
-            .subscribe(PongHandler {
-                count: Arc::clone(&pong_count),
-                notify: Arc::clone(&notified),
-            })
-            .expect("subscribe pong");
-
-        bus.publish(Ping).await.expect("publish ping");
-
-        // Wait for PongHandler to fire before shutting down.
-        tokio::time::timeout(std::time::Duration::from_secs(2), notified.notified())
-            .await
-            .expect("PongHandler did not fire within 2s");
-
-        bus.shutdown().await.expect("shutdown");
-
-        assert_eq!(
-            pong_count.load(Ordering::SeqCst),
-            1,
-            "pong handler should have fired once via #[handler] macro"
-        );
-    }
-}
-
 #[derive(Clone)]
 struct Job;
 

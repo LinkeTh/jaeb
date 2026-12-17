@@ -55,8 +55,7 @@ pub trait EventHandler<E: Event>: Send + Sync + 'static {
     ///
     /// Defaults to the handler's type name without its module path (`OrderAuditor`),
     /// or the function name for a plain `fn` item; closures have no name. A
-    /// [`SubscriptionPolicy::name`](crate::SubscriptionPolicy::name) overrides it, and the
-    /// deprecated standalone `#[handler]` macro (feature `macros`) names it after the function.
+    /// [`SubscriptionPolicy::name`](crate::SubscriptionPolicy::name) overrides it.
     fn name(&self) -> Option<&'static str> {
         short_type_name(std::any::type_name::<Self>())
     }
@@ -68,8 +67,7 @@ pub trait EventHandler<E: Event>: Send + Sync + 'static {
     /// no task, no retries, no dead letter, not counted as an invocation or as dropped. A panic here
     /// counts as a panic of [`handle`](Self::handle) for this event (terminal failure, dead letter if enabled).
     ///
-    /// Defaults to `true`. Closures get a condition via [`Conditional`]; the deprecated `#[handler]` macro via
-    /// `condition = path::to_fn`.
+    /// Defaults to `true`. Closures get a condition via [`Conditional`].
     fn condition(&self, event: &E) -> bool {
         let _ = event;
         true
@@ -395,8 +393,7 @@ where
 ///
 /// # Manual implementation
 ///
-/// Implement it to build a handler from dependencies in [`Deps`] at build time (the
-/// deprecated `#[handler]` macro, feature `macros`, generated it). An implementation
+/// Implement it to build a handler from dependencies in [`Deps`] at build time. An implementation
 /// looks like:
 ///
 /// ```rust
@@ -418,8 +415,8 @@ where
 /// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a handler descriptor",
-    note = "for a `#[handler] fn on_order`, register the generated struct: `.handler(OnOrderHandler)`",
-    note = "a `#[dead_letter_handler]` struct is registered with `.dead_letter(..)`, not `.handler(..)`"
+    note = "implement `HandlerDescriptor` for it, or subscribe the handler on the built bus with `EventBus::subscribe`",
+    note = "a dead-letter descriptor is registered with `.dead_letter(..)`, not `.handler(..)`"
 )]
 pub trait HandlerDescriptor: Send + Sync + 'static {
     /// Register this handler on `bus`, resolving any dependencies from `deps`.
@@ -464,7 +461,7 @@ pub trait HandlerDescriptor: Send + Sync + 'static {
 /// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a dead-letter descriptor",
-    note = "for a `#[dead_letter_handler] fn on_dead_letter`, register the generated struct: `.dead_letter(OnDeadLetterHandler)`"
+    note = "implement `DeadLetterDescriptor` for it, or subscribe the handler on the built bus with `EventBus::subscribe_dead_letters`"
 )]
 pub trait DeadLetterDescriptor: Send + Sync + 'static {
     /// Register this dead-letter handler on `bus`, resolving any dependencies

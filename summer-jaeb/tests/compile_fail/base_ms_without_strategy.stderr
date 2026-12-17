@@ -1,5 +1,0 @@
-error: `retry_base_ms` and `retry_max_ms` require `retry_strategy`; add `retry_strategy = "exponential"` (or `"exponential_jitter"` / `"fixed"`)
- --> tests/compile_fail/base_ms_without_strategy.rs:9:31
-  |
-9 | #[event_listener(retries = 3, retry_base_ms = 100)]
-  |                               ^^^^^^^^^^^^^

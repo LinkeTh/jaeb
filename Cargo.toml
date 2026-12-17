@@ -1,6 +1,6 @@
 [package]
 name = "jaeb"
-version = "0.8.3"
+version = "0.9.0"
 edition = "2024"
 authors = ["linket <t.linke@pripares.com>"]
 description = "Typed in-process event bus for Tokio with ordered sync/async listeners, retries, dead letters and middleware"
@@ -18,10 +18,7 @@ path = "src/lib.rs"
 [workspace]
 members = [
     ".",
-    "jaeb-macros",
-    "jaeb-macro-support",
     "jaeb-persistence",
-    "examples/summer-jaeb-demo",
     "examples/basic-pubsub",
     "examples/subscription-lifecycle",
     "examples/retry-strategies",
@@ -38,22 +35,17 @@ members = [
     "examples/jaeb-visualizer",
     "examples/axum-integration",
     "examples/observability-stack",
-    "summer-jaeb-macros",
-    "summer-jaeb",
 ]
 [dependencies]
 arc-swap = "1.9"
-jaeb-macros = { version = "0.8", path = "jaeb-macros", optional = true }
 metrics = { version = "0.25", optional = true }
 jaeb-persistence = { version = "0.8", path = "jaeb-persistence", optional = true }
-tokio = { version = "1.51", features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
+tokio = { version = "1.51", features = ["rt", "sync", "macros", "time"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tracing = { version = "0.1", features = ["std", "log"] }
 
 [features]
 default = []
-# Deprecated: `#[handler]` / `#[dead_letter_handler]` (removed before 1.0; see USAGE.md#migrating-from-the-standalone-macros).
-macros = ["dep:jaeb-macros"]
 metrics = ["dep:metrics"]
 # `TransactionalEvents::commit_with(tx)` for any `DbTransaction` (implement it for your own transaction type).
 persistence = ["dep:jaeb-persistence"]
@@ -86,14 +78,6 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(jaeb_loom)"] }
 [[bench]]
 name = "bus"
 harness = false
-
-[[test]]
-name = "macro_dep_handlers"
-required-features = ["macros"]
-
-[[test]]
-name = "macro_edge_cases"
-required-features = ["macros"]
 
 [[test]]
 name = "recorder"
