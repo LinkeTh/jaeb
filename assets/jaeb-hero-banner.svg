@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="432" viewBox="0 0 1440 432" role="img" aria-labelledby="title desc">
+  <title id="title">JAEB — Events. Dispatched. Reliably.</title>
+  <desc id="desc">The JAEB wordmark beside a copper signal branching into three listeners.</desc>
+  <defs>
+    <linearGradient id="copper">
+      <stop stop-color="#ff6041"/>
+      <stop offset="1" stop-color="#ffbf65"/>
+    </linearGradient>
+    <radialGradient id="ember">
+      <stop stop-color="#c54b29" stop-opacity=".32"/>
+      <stop offset="1" stop-color="#c54b29" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="frame">
+      <rect x="6" y="6" width="1428" height="420" rx="44"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1440" height="432" fill="#1c191c"/>
+    <circle cx="1000" cy="216" r="360" fill="url(#ember)"/>
+    <g fill="none" stroke="#82452e" stroke-width="3" opacity=".64">
+      <path d="M748 0C864 36 801 187 1000 187 M817 0C905 64 858 158 1000 158 M880 0C928 62 916 130 1000 130"/>
+      <path d="M771 432C891 394 815 245 1000 245 M834 432C924 357 872 274 1000 274 M908 432C947 365 916 302 1000 302"/>
+      <path d="M989 216C1145 216 1036 42 1220 42H1440 M989 216C1145 216 1036 390 1220 390H1440"/>
+      <path d="M1200 103H1440M1200 216H1440M1200 329H1440"/>
+    </g>
+    <g fill="#de8450">
+      <circle cx="876" cy="83" r="6"/>
+      <circle cx="1340" cy="103" r="6"/>
+      <circle cx="1300" cy="390" r="6"/>
+    </g>
+  </g>
+  <rect x="6" y="6" width="1428" height="420" rx="44" fill="none" stroke="#64352a" stroke-width="4"/>
+  <g transform="translate(1100 216) scale(.84)">
+    <path d="M-124 0H147 M-96 0C29 0 -8 -135 103 -135H126 M-96 0C29 0 -8 135 103 135H126" fill="none" stroke="url(#copper)" stroke-width="28"/>
+    <circle cx="-124" r="59" fill="#ff6943"/>
+    <circle cx="-124" r="24" fill="#1c191c"/>
+    <g fill="#ffbf65">
+      <circle cx="126" cy="-135" r="36"/>
+      <circle cx="147" r="36"/>
+      <circle cx="126" cy="135" r="36"/>
+    </g>
+  </g>
+  <g transform="translate(158 108)" fill="#fff8e9" fill-rule="evenodd">
+    <path d="M76 0H108V90C108 124 88 142 53 142C24 142 6 130 0 108L30 99C33 110 40 115 53 115C68 115 76 107 76 90Z"/>
+    <path d="M124 140L184 0H218L278 140H244L232 111H169L157 140ZM180 85H221L201 34Z"/>
+    <path d="M297 0H407V27H329V56H399V82H329V113H409V140H297Z"/>
+    <path d="M436 0H505C536 0 554 13 554 36C554 50 546 61 533 66C551 71 560 83 560 100C560 125 540 140 508 140H436ZM468 26V56H501C515 56 522 51 522 41S515 26 501 26ZM468 81V114H505C520 114 528 108 528 97S520 81 505 81Z"/>
+  </g>
+  <text x="155" y="312" font-family="Adwaita Sans, Inter, Arial, sans-serif" font-size="52" fill="#ffb479"
+        textLength="644" lengthAdjust="spacingAndGlyphs">Events. Dispatched. Reliably.</text>
+</svg>

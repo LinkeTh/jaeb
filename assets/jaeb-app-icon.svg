@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">JAEB event fan-out</title>
+  <defs>
+    <linearGradient id="copper">
+      <stop stop-color="#ff6041"/>
+      <stop offset="1" stop-color="#ffbf65"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="496" height="496" rx="110" fill="#1c191c" stroke="#64352a" stroke-width="8"/>
+  <g transform="translate(256 256)">
+    <path d="M-124 0H147 M-96 0C29 0 -8 -135 103 -135H126 M-96 0C29 0 -8 135 103 135H126" fill="none" stroke="url(#copper)" stroke-width="28"/>
+    <circle cx="-124" r="59" fill="#ff6943"/>
+    <circle cx="-124" r="24" fill="#1c191c"/>
+    <g fill="#ffbf65">
+      <circle cx="126" cy="-135" r="36"/>
+      <circle cx="147" r="36"/>
+      <circle cx="126" cy="135" r="36"/>
+    </g>
+  </g>
+</svg>

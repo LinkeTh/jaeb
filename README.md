@@ -1,4 +1,6 @@
-# ⚡ JAEB — Just Another Event Bus
+![JAEB hero banner](https://raw.githubusercontent.com/LinkeTh/jaeb/main/assets/jaeb-hero-banner.png)
+
+# <img src="https://raw.githubusercontent.com/LinkeTh/jaeb/main/assets/jaeb-app-icon.png" alt="" width="36" height="36" align="center"> JAEB — Just Another Event Bus
 
 [![crates.io](https://img.shields.io/crates/v/jaeb.svg)](https://crates.io/crates/jaeb)
 [![docs.rs](https://docs.rs/jaeb/badge.svg)](https://docs.rs/jaeb)
