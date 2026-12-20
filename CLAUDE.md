@@ -2,30 +2,15 @@
 
 Guidance for coding agents working in this repository.
 
-## Task Tracking (jdi)
+## Task tracking (jdi)
 
-Tasks for this repository are tracked with jdi via `jdi-cli` (project `jaeb`); use the `jdi` skill.
-
-- Check `jdi-cli task list` for open work; `jdi-cli task show <id>` before starting, `jdi-cli task start <id>` when you begin.
-- Finish with `jdi-cli task review <id> -c "..."` (default for code changes the user hasn't accepted), `done -c` or `defer -c`.
-  The comment says what changed, how it was verified, and what is still open.
-- Work found outside the current task is recorded with `jdi-cli task add "<title>" -d "<details>"`, not done on the side.
-- Exit code 3 means the jdi service is not running: tell the user, do not start it yourself.
+jdi project `jaeb`; how to work with tasks: `~/.claude/rules/jdi.md`.
 
 ## Memory (oosoom)
 
-Project knowledge lives in oosoom under `projects/jaeb/` (start at `projects/jaeb/index`). Use the `oosoom-memory` skill.
+Wiki prefix `projects/jaeb/` (start at `projects/jaeb/index`); how to read and write it: `~/.claude/rules/oosoom-memory.md`.
 
-- **Before** non-trivial work: `oosoom grep -i -l '<topic>' 'projects/jaeb'` and read what's relevant. Trust the code over the wiki when they disagree; fix the wiki under the rule below.
-- **Write only from `main` (or `release/*`), after the merge and once its checks pass**, as the session that merged. Feature branches, worktrees and subagents never write: they end their report (or `task review` comment) with a `Knowledge candidates` list (fact, target doc, files/symbols it rests on, facts it made false). The merging session checks each candidate against the merged code and records it; drop what the code doesn't bear out. The oosoom branch-guard hook (`oosoom/skills/claude-code/hooks/oosoom-branch-guard.sh`) refuses writes from other branches.
-- **When recording**, distill what you learned that is still true next month into the matching doc (architecture, api, modules/*, data-model, security, dev, decisions, gotchas):
-  - Record: design decisions and their reasons, new or changed APIs, invariants, non-obvious behaviour, pitfalls you hit, commands that work.
-  - Don't record: git refs, task or PR status, metrics, timestamps, line numbers, debugging transcripts, guesses, secrets of any kind.
-- Update existing docs (`cat`, then `edit`/`append --if-rev N`) rather than creating new ones. Remove or correct facts your change made false.
-- Keep entries short and factual, and cite file paths and symbols, not line numbers.
-- Diagrams are ```mermaid blocks in the fitting diagram type (flowchart, sequenceDiagram, stateDiagram-v2, erDiagram, …), never ASCII art.
-- If `oosoom` exits with 3, the service is down: mention it and carry on without memory, don't start it.
-- `design/*.md` stays the source of truth for invariants and contracts; the wiki summarizes and cross-links them.
+`design/*.md` stays the source of truth for invariants and contracts; the wiki summarizes and cross-links them.
 
 ## Mission
 
